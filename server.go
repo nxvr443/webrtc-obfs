@@ -10,8 +10,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
-	"github.com/pion/dtls/v3"
-	"github.com/pion/dtls/v3/pkg/protocol/handshake"
+	"github.com/nxvr443/webrtc-obfs/internal/pion-dtls"
+	"github.com/nxvr443/webrtc-obfs/internal/pion-dtls/pkg/protocol/handshake"
 	"github.com/pion/stun/v3"
 )
 

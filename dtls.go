@@ -14,7 +14,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/pion/dtls/v3"
+	"github.com/nxvr443/webrtc-obfs/internal/pion-dtls"
 )
 
 var _ = dtls.VersionDTLS12

@@ -8,7 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"math/big"
-	"github.com/pion/dtls/v3/pkg/protocol/extension"
+	"github.com/nxvr443/webrtc-obfs/internal/pion-dtls/pkg/protocol/extension"
 )
 
 

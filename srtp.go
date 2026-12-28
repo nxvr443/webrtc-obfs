@@ -13,7 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 	"golang.org/x/crypto/hkdf"
-	"github.com/pion/dtls/v3"
+	"github.com/nxvr443/webrtc-obfs/internal/pion-dtls"
 )
 
 // ============================================================================

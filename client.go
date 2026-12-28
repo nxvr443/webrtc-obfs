@@ -13,11 +13,11 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
-	"github.com/pion/dtls/v3"
-	"github.com/pion/dtls/v3/pkg/crypto/elliptic"
-	"github.com/pion/dtls/v3/pkg/crypto/signaturehash"
-	"github.com/pion/dtls/v3/pkg/protocol/extension"
-	"github.com/pion/dtls/v3/pkg/protocol/handshake"
+	"github.com/nxvr443/webrtc-obfs/internal/pion-dtls"
+	"github.com/nxvr443/webrtc-obfs/internal/pion-dtls/pkg/crypto/elliptic"
+	"github.com/nxvr443/webrtc-obfs/internal/pion-dtls/pkg/crypto/signaturehash"
+	"github.com/nxvr443/webrtc-obfs/internal/pion-dtls/pkg/protocol/extension"
+	"github.com/nxvr443/webrtc-obfs/internal/pion-dtls/pkg/protocol/handshake"
 	"github.com/pion/stun/v3"
 )
 
