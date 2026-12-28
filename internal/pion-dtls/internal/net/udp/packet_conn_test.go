@@ -17,7 +17,7 @@ import (
 	"time"
 
 	dtlsnet "github.com/nxvr443/webrtc-obfs/internal/pion-dtls/pkg/net"
-	"github.com/pion/transport/v4/test"
+	"github.com/pion/transport/v5/test"
 	"github.com/stretchr/testify/assert"
 )
 

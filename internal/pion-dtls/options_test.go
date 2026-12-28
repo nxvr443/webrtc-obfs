@@ -14,7 +14,7 @@ import (
 	"github.com/nxvr443/webrtc-obfs/internal/pion-dtls/pkg/crypto/selfsign"
 	dtlsnet "github.com/nxvr443/webrtc-obfs/internal/pion-dtls/pkg/net"
 	"github.com/nxvr443/webrtc-obfs/internal/pion-dtls/pkg/protocol"
-	"github.com/pion/transport/v4/dpipe"
+	"github.com/pion/transport/v5/dpipe"
 	"github.com/stretchr/testify/require"
 )
 

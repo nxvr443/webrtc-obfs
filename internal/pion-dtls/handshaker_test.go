@@ -14,13 +14,124 @@ import (
 
 	"github.com/nxvr443/webrtc-obfs/internal/pion-dtls/pkg/crypto/selfsign"
 	"github.com/nxvr443/webrtc-obfs/internal/pion-dtls/pkg/crypto/signaturehash"
+	"github.com/nxvr443/webrtc-obfs/internal/pion-dtls/pkg/protocol"
 	"github.com/nxvr443/webrtc-obfs/internal/pion-dtls/pkg/protocol/alert"
 	"github.com/nxvr443/webrtc-obfs/internal/pion-dtls/pkg/protocol/handshake"
 	"github.com/nxvr443/webrtc-obfs/internal/pion-dtls/pkg/protocol/recordlayer"
 	"github.com/pion/logging"
-	"github.com/pion/transport/v4/test"
+	"github.com/pion/transport/v5/test"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
+
+func TestCookieResponsesBackoff(t *testing.T) {
+	for _, disabled := range []bool{false, true} {
+		cfg := &handshakeConfig{
+			initialRetransmitInterval: time.Hour, disableRetransmitBackoff: disabled,
+			log: logging.NewDefaultLoggerFactory().NewLogger("dtls"),
+		}
+		cache := newHandshakeCache()
+		fsm := newHandshakeFSM(&State{isClient: true}, cache, cfg, flight1)
+		conn := &flightTestConn{recv: make(chan recvHandshakeState, 1)}
+		for sequence, cookie := range []byte{1, 1, 2, 3} {
+			seq := uint16(sequence) //nolint:gosec // Small test sequence.
+			raw, err := (&handshake.Handshake{
+				Header: handshake.Header{MessageSequence: seq},
+				Message: &handshake.MessageHelloVerifyRequest{
+					Version: protocol.Version1_2, Cookie: []byte{cookie},
+				},
+			}).Marshal()
+			require.NoError(t, err)
+			require.NoError(t, cache.push(raw, 0, seq, handshake.TypeHelloVerifyRequest, false))
+			conn.recv <- recvHandshakeState{done: make(chan struct{})}
+			interval := fsm.retransmitInterval
+			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+			started := time.Now()
+			next, err := fsm.wait(ctx, conn)
+			cancel()
+			if sequence == 3 {
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+				require.Equal(t, handshakeErrored, next)
+
+				continue
+			}
+			require.NoError(t, err)
+			require.Equal(t, handshakePreparing, next)
+			if sequence > 0 {
+				assert.GreaterOrEqual(t, time.Since(started), interval)
+				if !disabled {
+					interval *= 2
+				}
+				assert.Equal(t, interval, fsm.retransmitInterval)
+			}
+			if sequence == 0 {
+				fsm.retransmitInterval = 5 * time.Millisecond
+			} else if sequence == 2 {
+				fsm.retransmitInterval = time.Hour
+			}
+		}
+	}
+}
+
+func TestCookieRetryKeepsReceiving(t *testing.T) {
+	cfg := &handshakeConfig{
+		initialRetransmitInterval: time.Hour,
+		log:                       logging.NewDefaultLoggerFactory().NewLogger("dtls"),
+	}
+	cache := newHandshakeCache()
+	fsm := newHandshakeFSM(&State{isClient: true}, cache, cfg, flight1)
+	conn := &flightTestConn{recv: make(chan recvHandshakeState, 1)}
+	receive := func(seq uint16, cookie byte) chan struct{} {
+		raw, err := (&handshake.Handshake{
+			Header: handshake.Header{MessageSequence: seq},
+			Message: &handshake.MessageHelloVerifyRequest{
+				Version: protocol.Version1_2, Cookie: []byte{cookie},
+			},
+		}).Marshal()
+		require.NoError(t, err)
+		require.NoError(t, cache.push(raw, 0, seq, handshake.TypeHelloVerifyRequest, false))
+		done := make(chan struct{})
+		conn.recv <- recvHandshakeState{done: done}
+
+		return done
+	}
+
+	handled := func(done chan struct{}) {
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			require.FailNow(t, "a HelloVerifyRequest waited while the cookie retry was paced")
+		}
+	}
+
+	first := receive(0, 1)
+	next, err := fsm.wait(t.Context(), conn)
+	require.NoError(t, err)
+	require.Equal(t, handshakePreparing, next)
+	select {
+	case <-first:
+		require.FailNow(t, "reader resumed before flight 3 was generated")
+	default:
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	waitErr := make(chan error, 1)
+	go func() {
+		_, err := fsm.wait(ctx, conn)
+		waitErr <- err
+	}()
+	handled(receive(1, 2))
+	handled(receive(2, 3))
+	assert.Equal(t, []byte{3}, fsm.state.cookie)
+	select {
+	case err := <-waitErr:
+		require.FailNow(t, "the cookie retry did not wait for the timer", "%v", err)
+	default:
+	}
+	cancel()
+	require.ErrorIs(t, <-waitErr, context.Canceled)
+}
 
 const nonZeroRetransmitInterval = 100 * time.Millisecond
 
@@ -414,6 +525,7 @@ func (c *flightTestConn) notify(context.Context, alert.Level, alert.Description)
 func (c *flightTestConn) writePackets(_ context.Context, pkts []*packet) error { //nolint:cyclop
 	time.Sleep(c.delay)
 	isRetransmit := false
+	isClientHello := false
 	for _, pkt := range pkts {
 		if c.filter != nil && !c.filter(pkt) {
 			continue
@@ -421,42 +533,49 @@ func (c *flightTestConn) writePackets(_ context.Context, pkts []*packet) error {
 		if c.retransmit != nil && c.retransmit(pkt) {
 			isRetransmit = true
 		}
-		if handshake, ok := pkt.record.Content.(*handshake.Handshake); ok {
+		if hs, ok := pkt.record.Content.(*handshake.Handshake); ok { //nolint:nestif
+			isClientHello = isClientHello || hs.Message.Type() == handshake.TypeClientHello
 			handshakeRaw, err := pkt.record.Marshal()
 			if err != nil {
 				return err
 			}
 
-			c.handshakeCache.push(
+			if err = c.handshakeCache.push(
 				handshakeRaw[recordlayer.FixedHeaderSize:],
 				pkt.record.Header.Epoch,
-				handshake.Header.MessageSequence,
-				handshake.Header.Type,
+				hs.Header.MessageSequence,
+				hs.Header.Type,
 				c.state.isClient,
-			)
+			); err != nil {
+				return err
+			}
 
-			content, err := handshake.Message.Marshal()
+			content, err := hs.Message.Marshal()
 			if err != nil {
 				return err
 			}
-			handshake.Header.Length = uint32(len(content))         //nolint:gosec // G115
-			handshake.Header.FragmentLength = uint32(len(content)) //nolint:gosec // G115
-			hdr, err := handshake.Header.Marshal()
+			hs.Header.Length = uint32(len(content))         //nolint:gosec // G115
+			hs.Header.FragmentLength = uint32(len(content)) //nolint:gosec // G115
+			hdr, err := hs.Header.Marshal()
 			if err != nil {
 				return err
 			}
-			c.otherEndCache.push(
+			if err = c.otherEndCache.push(
 				append(hdr, content...),
 				pkt.record.Header.Epoch,
-				handshake.Header.MessageSequence,
-				handshake.Header.Type,
+				hs.Header.MessageSequence,
+				hs.Header.Type,
 				c.state.isClient,
-			)
+			); err != nil {
+				return err
+			}
 		}
 	}
 	go func() {
 		select {
-		case c.otherEndRecv <- recvHandshakeState{done: make(chan struct{}), isRetransmit: isRetransmit}:
+		case c.otherEndRecv <- recvHandshakeState{
+			done: make(chan struct{}), isRetransmit: isRetransmit, isClientHelloRetransmit: isClientHello,
+		}:
 		case <-c.done:
 		}
 	}()

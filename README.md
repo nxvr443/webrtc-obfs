@@ -6,7 +6,7 @@ Extracted from [Aetheria](https://github.com/nxvr443/Aetheria).
 
 ## Dependencies
 
-`github.com/pion/stun/v3`, `golang.org/x/crypto`, and the Go standard library (with the patched `pion/dtls/v3` vendored under `internal/pion-dtls` so no `replace` directive is required by consumers).
+`github.com/pion/stun/v3`, `golang.org/x/crypto`, and the Go standard library (with the patched `pion/dtls/v3 v3.1.16` vendored under `internal/pion-dtls` so no `replace` directive is required by consumers).
 
 ## Usage
 
