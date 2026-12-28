@@ -1,0 +1,993 @@
+package webrtcobfs
+
+import (
+	"crypto/rand"
+	"encoding/binary"
+	"encoding/hex"
+	"sync"
+	"sync/atomic"
+	"time"
+	"github.com/pion/stun/v3"
+)
+
+type rtpMediaState struct {
+	persona         callPersona
+	videoSSRC       uint32
+	audioSSRC       uint32
+	absTimeOffsetNs int64
+	videoExtSeq     uint64 // (roc << 16) | seq16
+	audioExtSeq     uint64 // (roc << 16) | seq16
+	videoTS         uint32
+	audioTS         uint32
+	videoFrameID    uint32
+	transportCCSeq  uint32 // RFC 8888 transport sequence counter (starts at 1 like Chrome libwebrtc)
+	fragSeq         uint32 // Fragment ID counter for VP8 datagram splitting
+	fragReasm       rtpFragReassembler
+	srtcpIndex      uint32
+
+	txVideoPackets uint32
+	txVideoOctets  uint32
+	txAudioPackets uint32
+	txAudioOctets  uint32
+	peerVideo      peerStreamStats
+	peerAudio      peerStreamStats
+	cname          [16]byte
+
+	twccMu      sync.Mutex
+	twccSamples []twccSample
+	twccFbCount uint32
+
+	videoMu          sync.Mutex
+	videoClockBaseNs int64
+	videoClockTicks  uint64
+	lastVideoFrameNs int64
+	lastVideoTSNano  int64
+	lastVideoPktNs   int64
+	frameClosed      bool
+	videoBurstFrame  bool
+	frameSlices      uint16
+	frameSliceCap    uint16
+
+	audioMu            sync.Mutex
+	lastAudioFrameNs   int64
+	lastAudioTSNano    int64
+	lastCachedAudioTS  uint32
+	lastCachedAudioLvl byte
+	speechActive       bool
+	speechFramesLeft   int
+	speechDBov         int
+	syllableTargetDBov int
+	syllableFramesLeft int
+	vbrKeepaliveLen    int
+}
+
+const cnameAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+// rotate generates fresh random SSRCs, sequence offsets, CNAME, and speech state for session creation or rotation.
+func (m *rtpMediaState) rotate() {
+	var ssrcBytes [8]byte
+	_, _ = rand.Read(ssrcBytes[:])
+	var seqBytes [4]byte
+	_, _ = rand.Read(seqBytes[:])
+	var tsBytes [8]byte
+	_, _ = rand.Read(tsBytes[:])
+	var cnameRand [16]byte
+	_, _ = rand.Read(cnameRand[:])
+	var skewBytes [8]byte
+	_, _ = rand.Read(skewBytes[:])
+
+	// Give each peer an independent NTP clock phase for abs-send-time (clock skew).
+	skewSec := int64(binary.BigEndian.Uint32(skewBytes[0:4])%3000) - 1500
+	skewSub := int64(binary.BigEndian.Uint32(skewBytes[4:8])%1_000_000_000) - 500_000_000
+	atomic.StoreInt64(&m.absTimeOffsetNs, skewSec*1_000_000_000+skewSub)
+
+	atomic.StoreUint32(&m.videoSSRC, binary.BigEndian.Uint32(ssrcBytes[0:4]))
+	atomic.StoreUint32(&m.audioSSRC, binary.BigEndian.Uint32(ssrcBytes[4:8]))
+	atomic.StoreUint64(&m.videoExtSeq, uint64(binary.BigEndian.Uint16(seqBytes[0:2])&0x7FFF))
+	atomic.StoreUint64(&m.audioExtSeq, uint64(binary.BigEndian.Uint16(seqBytes[2:4])&0x7FFF))
+	atomic.StoreUint32(&m.videoTS, binary.BigEndian.Uint32(tsBytes[0:4]))
+	atomic.StoreUint32(&m.audioTS, binary.BigEndian.Uint32(tsBytes[4:8]))
+	atomic.StoreUint32(&m.transportCCSeq, 0)
+	atomic.StoreUint32(&m.srtcpIndex, 0)
+	atomic.StoreUint32(&m.txVideoPackets, 0)
+	atomic.StoreUint32(&m.txVideoOctets, 0)
+	atomic.StoreUint32(&m.txAudioPackets, 0)
+	atomic.StoreUint32(&m.txAudioOctets, 0)
+	atomic.StoreUint32(&m.twccFbCount, 0)
+	m.peerVideo.reset()
+	m.peerAudio.reset()
+
+	m.twccMu.Lock()
+	m.twccSamples = nil
+	m.twccMu.Unlock()
+
+	m.videoMu.Lock()
+	m.videoClockBaseNs = 0
+	m.videoClockTicks = 0
+	m.lastVideoFrameNs = 0
+	m.lastVideoTSNano = 0
+	m.lastVideoPktNs = 0
+	m.frameClosed = false
+	m.videoBurstFrame = false
+	m.frameSlices = 0
+	m.frameSliceCap = uint16(randRange(36, 60))
+	for i := range m.cname {
+		m.cname[i] = cnameAlphabet[int(cnameRand[i])%len(cnameAlphabet)]
+	}
+	m.videoMu.Unlock()
+
+	m.persona.ensureInit()
+	m.audioMu.Lock()
+	m.lastAudioFrameNs = 0
+	m.lastAudioTSNano = 0
+	m.lastCachedAudioTS = 0
+	m.lastCachedAudioLvl = 0
+	m.speechActive = randBoolPct(m.persona.speechActivePct)
+	if m.speechActive {
+		m.speechFramesLeft = randRange(m.persona.speechFramesMin, m.persona.speechFramesMax)
+		m.speechDBov = randRange(m.persona.activeDBovMin+4, m.persona.activeDBovMax-6)
+		m.syllableTargetDBov = randRange(m.persona.activeDBovMin, m.persona.activeDBovMax-8)
+		m.vbrKeepaliveLen = randRange(m.persona.vbrSpeechMin+6, m.persona.vbrSpeechMax-20)
+	} else {
+		m.speechFramesLeft = randRange(m.persona.pauseFramesMin, m.persona.pauseFramesMax)
+		m.speechDBov = randRange(m.persona.noiseDBovMin+2, m.persona.noiseDBovMax-2)
+		m.syllableTargetDBov = randRange(m.persona.activeDBovMin+2, m.persona.activeDBovMax-6)
+		m.vbrKeepaliveLen = randRange(m.persona.vbrNoiseMin+2, m.persona.vbrNoiseMax-2)
+	}
+	m.syllableFramesLeft = randRange(m.persona.syllableFramesMin, m.persona.syllableFramesMax)
+	m.audioMu.Unlock()
+}
+
+func nextSeqAndROC(counter *uint64) (roc uint32, seq uint16) {
+	v := atomic.AddUint64(counter, 1)
+	return uint32((v >> 16) & 0xFFFFFFFF), uint16(v & 0xFFFF)
+}
+
+func (m *rtpMediaState) resetROCsForNewKeys() {
+	resetCounter := func(counter *uint64) {
+		for {
+			cur := atomic.LoadUint64(counter)
+			seq16 := uint16(cur & 0xFFFF)
+			var next uint64
+			if seq16 != 0xFFFF {
+				next = uint64(seq16)
+			}
+			if atomic.CompareAndSwapUint64(counter, cur, next) {
+				return
+			}
+		}
+	}
+	resetCounter(&m.videoExtSeq)
+	resetCounter(&m.audioExtSeq)
+	atomic.StoreUint32(&m.srtcpIndex, 0)
+}
+
+func (m *rtpMediaState) isFrameClosed() bool {
+	m.videoMu.Lock()
+	defer m.videoMu.Unlock()
+	return m.frameClosed
+}
+
+func (m *rtpMediaState) nextVideoFrame(now time.Time, payloadLen int, explicitMarker *bool, explicitSameTS bool, isKeepalive bool) (roc uint32, seq uint16, ts uint32, frameID uint8, marker bool, isContinuation bool) {
+	roc, seq = nextSeqAndROC(&m.videoExtSeq)
+	nowNs := now.UnixNano()
+
+	m.videoMu.Lock()
+	defer m.videoMu.Unlock()
+
+	if explicitMarker != nil {
+		m.lastVideoPktNs = nowNs
+		m.videoBurstFrame = false
+		if explicitSameTS {
+			ts = atomic.LoadUint32(&m.videoTS)
+			frameID = uint8(atomic.LoadUint32(&m.videoFrameID) & 0x7F)
+			m.frameClosed = *explicitMarker
+			return roc, seq, ts, frameID, *explicitMarker, true
+		}
+		var ticks uint32 = 3000
+		if m.lastVideoFrameNs != 0 && nowNs > m.lastVideoFrameNs {
+			elapsed := nowNs - m.lastVideoFrameNs
+			if elapsed >= int64(12*time.Millisecond) {
+				ticks = uint32((uint64(elapsed)*90000 + 500_000_000) / 1_000_000_000)
+				if ticks < 1500 {
+					ticks = 1500
+				}
+			}
+		}
+		if m.videoClockBaseNs == 0 {
+			m.videoClockBaseNs = nowNs
+		}
+		m.videoClockTicks += uint64(ticks)
+		m.lastVideoFrameNs = nowNs
+		m.lastVideoTSNano = nowNs
+		ts = atomic.AddUint32(&m.videoTS, ticks)
+		frameID = uint8(atomic.AddUint32(&m.videoFrameID, 1) & 0x7F)
+		m.frameSlices = 1
+		m.frameSliceCap = uint16(randRange(24, 38))
+		m.frameClosed = *explicitMarker
+		return roc, seq, ts, frameID, *explicitMarker, false
+	}
+
+	if m.lastVideoFrameNs == 0 {
+		m.videoClockBaseNs = nowNs
+		m.videoClockTicks = 3000
+		m.lastVideoFrameNs = nowNs
+		m.lastVideoTSNano = nowNs
+		m.lastVideoPktNs = nowNs
+		ts = atomic.AddUint32(&m.videoTS, 3000)
+		frameID = uint8(atomic.AddUint32(&m.videoFrameID, 1) & 0x7F)
+		m.frameSlices = 1
+		m.frameSliceCap = uint16(randRange(24, 38))
+		m.videoBurstFrame = false
+		m.frameClosed = isKeepalive
+		return roc, seq, ts, frameID, isKeepalive, false
+	}
+
+	dtSincePrev := nowNs - m.lastVideoPktNs
+	_ = dtSincePrev
+	m.lastVideoPktNs = nowNs
+
+	elapsed := nowNs - m.lastVideoFrameNs
+	if elapsed < 0 {
+		elapsed = 0
+	}
+
+	// Start a new VP8 frame on idle keepalive, after >=25ms (~30-40fps boundary),
+	// or once the previous frame already emitted Marker=1, or when slice cap reached.
+	if isKeepalive || elapsed >= int64(25*time.Millisecond) || m.frameClosed || m.frameSlices >= m.frameSliceCap {
+		if m.videoClockBaseNs == 0 {
+			m.videoClockBaseNs = m.lastVideoFrameNs
+		}
+		wallTotalNs := nowNs - m.videoClockBaseNs
+		if wallTotalNs < 0 {
+			wallTotalNs = 0
+		}
+		expectedTotalTicks := (uint64(wallTotalNs)*90000+500_000_000)/1_000_000_000 + 3000
+		var ticks uint32 = 1500
+		if expectedTotalTicks > m.videoClockTicks {
+			diff := uint32(expectedTotalTicks - m.videoClockTicks)
+			if diff > ticks {
+				ticks = diff
+			}
+		}
+		m.videoClockTicks += uint64(ticks)
+		m.lastVideoFrameNs = nowNs
+		m.lastVideoTSNano = nowNs
+		ts = atomic.AddUint32(&m.videoTS, ticks)
+		frameID = uint8(atomic.AddUint32(&m.videoFrameID, 1) & 0x7F)
+		m.frameSlices = 1
+		m.frameSliceCap = uint16(randRange(24, 38))
+		m.videoBurstFrame = false
+		m.frameClosed = isKeepalive
+		return roc, seq, ts, frameID, isKeepalive, false
+	}
+
+	// Same frame window (<25ms): emit VP8 continuation slice (S=0) at constant RTP timestamp.
+	m.frameSlices++
+	ts = atomic.LoadUint32(&m.videoTS)
+	frameID = uint8(atomic.LoadUint32(&m.videoFrameID) & 0x7F)
+	if m.frameSliceCap == 0 {
+		m.frameSliceCap = uint16(randRange(24, 38))
+	}
+	shouldClose := m.frameSlices >= m.frameSliceCap || elapsed >= int64(24*time.Millisecond)
+	if shouldClose {
+		m.frameClosed = true
+		marker = true
+	}
+	return roc, seq, ts, frameID, marker, true
+}
+
+func (m *rtpMediaState) nextVideoKeepaliveLen() int {
+	// Compact static VP8 interframe keepalives (~92%) with occasional (~8%) refresh frames
+	if randBoolPct(8) {
+		return randRange(380, 680)
+	}
+	return randRange(145, 360)
+}
+
+func (m *rtpMediaState) nextAudioMeta(now time.Time, payloadLen int) (roc uint32, seq uint16, ts uint32, levelByte byte, keepaliveLen int) {
+	roc, seq = nextSeqAndROC(&m.audioExtSeq)
+	nowNs := now.UnixNano()
+
+	m.audioMu.Lock()
+	defer m.audioMu.Unlock()
+
+	if m.lastAudioFrameNs == 0 {
+		m.lastAudioFrameNs = nowNs
+		m.lastAudioTSNano = nowNs
+		ts = atomic.AddUint32(&m.audioTS, 960)
+	} else {
+		elapsed := nowNs - m.lastAudioFrameNs
+		if elapsed < 0 {
+			elapsed = 0
+		}
+
+		if elapsed >= 2*audioFrameDurationNs {
+			frames := elapsed / audioFrameDurationNs
+			var ticks uint32
+			if frames > 1500 {
+				ticks = uint32((uint64(elapsed) * 48000) / 1_000_000_000)
+				m.lastAudioFrameNs = nowNs
+			} else {
+				ticks = uint32(frames * 960)
+				m.lastAudioFrameNs += frames * audioFrameDurationNs
+			}
+			m.lastAudioTSNano = m.lastAudioFrameNs
+			ts = atomic.AddUint32(&m.audioTS, ticks)
+		} else if elapsed >= int64(16*time.Millisecond) {
+			m.lastAudioFrameNs += audioFrameDurationNs
+			m.lastAudioTSNano = m.lastAudioFrameNs
+			ts = atomic.AddUint32(&m.audioTS, 960)
+		} else {
+			// Sub-20ms QUIC burst (<250B ACKs): keep audioTS anchored to the current 20ms frame
+			// without advancing 960 ticks per packet so audio RTP TS never drifts ahead of NTP.
+			ts = atomic.LoadUint32(&m.audioTS)
+		}
+	}
+
+	m.persona.ensureInit()
+
+	// Larger Opus payloads (>18B) always carry active media/data and never DTX silence (VAD=0).
+	if payloadLen > 18 {
+		if !m.speechActive {
+			m.speechActive = true
+			m.speechFramesLeft = randRange(m.persona.speechFramesMin, m.persona.speechFramesMax)
+			m.syllableFramesLeft = randRange(m.persona.syllableFramesMin, m.persona.syllableFramesMax)
+		} else {
+			m.speechFramesLeft--
+			if m.speechFramesLeft <= 0 {
+				m.speechFramesLeft = randRange(m.persona.speechFramesMin, m.persona.speechFramesMax)
+			}
+		}
+		clamped := payloadLen
+		if clamped < 20 {
+			clamped = 20
+		} else if clamped > 140 {
+			clamped = 140
+		}
+		targetDBov := 40 - ((clamped - 20) * 20 / 120) + randRange(-3, 3)
+		if targetDBov < m.persona.activeDBovMin {
+			targetDBov = m.persona.activeDBovMin
+		} else if targetDBov > m.persona.activeDBovMax {
+			targetDBov = m.persona.activeDBovMax
+		}
+		m.speechDBov = targetDBov
+		m.syllableTargetDBov = targetDBov
+		m.vbrKeepaliveLen = clamped
+		if m.vbrKeepaliveLen < m.persona.vbrSpeechMin {
+			m.vbrKeepaliveLen = m.persona.vbrSpeechMin
+		} else if m.vbrKeepaliveLen > m.persona.vbrSpeechMax {
+			m.vbrKeepaliveLen = m.persona.vbrSpeechMax
+		}
+		levelByte = 0x80 | byte(m.speechDBov)
+		return roc, seq, ts, levelByte, 0
+	}
+
+	hasPayload := payloadLen > 0
+
+	// Organic Markov talkspurt / syllable envelope + correlated Opus VBR packet lengths
+	// for idle DTX/comfort-noise keepalives and tiny (<=18B) payloads.
+	m.speechFramesLeft--
+	if m.speechFramesLeft <= 0 {
+		m.speechActive = !m.speechActive
+		if m.speechActive {
+			m.speechFramesLeft = randRange(m.persona.speechFramesMin, m.persona.speechFramesMax)
+			m.syllableTargetDBov = randRange(m.persona.activeDBovMin+2, m.persona.activeDBovMax-6)
+			m.syllableFramesLeft = randRange(m.persona.syllableFramesMin, m.persona.syllableFramesMax)
+			m.speechDBov = randRange(m.persona.activeDBovMin+10, m.persona.activeDBovMax-2)
+			m.vbrKeepaliveLen = randRange(m.persona.vbrSpeechMin+6, m.persona.vbrSpeechMax-30)
+		} else {
+			m.speechFramesLeft = randRange(m.persona.pauseFramesMin, m.persona.pauseFramesMax)
+			m.speechDBov = randRange(m.persona.noiseDBovMin+2, m.persona.noiseDBovMax-2)
+			m.vbrKeepaliveLen = randRange(m.persona.vbrNoiseMin, m.persona.vbrNoiseMax-2)
+		}
+	}
+
+	if m.speechActive {
+		m.syllableFramesLeft--
+		if m.syllableFramesLeft <= 0 {
+			m.syllableTargetDBov = randRange(m.persona.activeDBovMin+1, m.persona.activeDBovMax-5)
+			m.syllableFramesLeft = randRange(m.persona.syllableFramesMin, m.persona.syllableFramesMax)
+		}
+		target := m.syllableTargetDBov
+		if m.speechFramesLeft <= 2 {
+			target += 6 // natural phrase fade-out
+		}
+		delta := target - m.speechDBov
+		if delta > 3 {
+			delta = 3
+		} else if delta < -3 {
+			delta = -3
+		}
+		m.speechDBov += delta + randRange(-2, 2)
+		if m.speechDBov < m.persona.activeDBovMin {
+			m.speechDBov = m.persona.activeDBovMin
+		} else if m.speechDBov > m.persona.activeDBovMax {
+			m.speechDBov = m.persona.activeDBovMax
+		}
+		levelByte = 0x80 | byte(m.speechDBov)
+
+		if !hasPayload {
+			// Broaden natural VBR speech payload sizes so tunneled frames blend in
+			energyLen := 40 + (m.persona.activeDBovMax-m.speechDBov)*2 + randRange(-6, 10)
+			lenStep := (energyLen - m.vbrKeepaliveLen) / 2
+			m.vbrKeepaliveLen += lenStep + randRange(-8, 9)
+			if m.vbrKeepaliveLen < m.persona.vbrSpeechMin {
+				m.vbrKeepaliveLen = m.persona.vbrSpeechMin
+			} else if m.vbrKeepaliveLen > m.persona.vbrSpeechMax {
+				m.vbrKeepaliveLen = m.persona.vbrSpeechMax
+			}
+			keepaliveLen = m.vbrKeepaliveLen
+		}
+	} else {
+		m.speechDBov += randRange(-2, 2)
+		if m.speechDBov < m.persona.noiseDBovMin {
+			m.speechDBov = m.persona.noiseDBovMin
+		} else if m.speechDBov > m.persona.noiseDBovMax {
+			m.speechDBov = m.persona.noiseDBovMax
+		}
+		levelByte = byte(m.speechDBov) // VAD=0
+		if !hasPayload {
+			m.vbrKeepaliveLen += randRange(-3, 3)
+			if m.vbrKeepaliveLen < m.persona.vbrNoiseMin {
+				m.vbrKeepaliveLen = m.persona.vbrNoiseMin
+			} else if m.vbrKeepaliveLen > m.persona.vbrNoiseMax {
+				m.vbrKeepaliveLen = m.persona.vbrNoiseMax
+			}
+			keepaliveLen = m.vbrKeepaliveLen
+		}
+	}
+	return roc, seq, ts, levelByte, keepaliveLen
+}
+
+func extractWireTCC(raw []byte) (uint16, bool) {
+	if len(raw) < rtpHeaderLen+4 || (raw[0]&rtpFlagExtension) == 0 {
+		return 0, false
+	}
+	if binary.BigEndian.Uint16(raw[rtpHeaderLen:rtpHeaderLen+2]) != rtpExtProfileOneByte {
+		return 0, false
+	}
+	extWords := int(binary.BigEndian.Uint16(raw[rtpHeaderLen+2 : rtpHeaderLen+4]))
+	extEnd := rtpHeaderLen + 4 + extWords*4
+	if extEnd > len(raw) {
+		extEnd = len(raw)
+	}
+	for off := rtpHeaderLen + 4; off < extEnd; {
+		if raw[off] == 0 {
+			off++
+			continue
+		}
+		id := raw[off] >> 4
+		l := int(raw[off]&0x0F) + 1
+		off++
+		if id == 0x0F || off+l > extEnd {
+			break
+		}
+		if id == 2 && l == 2 {
+			return binary.BigEndian.Uint16(raw[off : off+2]), true
+		}
+		off += l
+	}
+	return 0, false
+}
+
+func (m *rtpMediaState) recordIncomingSR(senderSSRC uint32, ntpMSW uint32, ntpLSW uint32, now time.Time) {
+	lsr := ((ntpMSW & 0xFFFF) << 16) | (ntpLSW >> 16)
+	recvNs := now.UnixNano()
+	audioSSRC := atomic.LoadUint32(&m.peerAudio.ssrc)
+	videoSSRC := atomic.LoadUint32(&m.peerVideo.ssrc)
+	switch {
+	case senderSSRC != 0 && senderSSRC == audioSSRC:
+		m.peerAudio.setSR(lsr, recvNs)
+	case senderSSRC != 0 && senderSSRC == videoSSRC:
+		m.peerVideo.setSR(lsr, recvNs)
+	default:
+		if senderSSRC != audioSSRC {
+			m.peerVideo.setSR(lsr, recvNs)
+		}
+		if senderSSRC != videoSSRC {
+			m.peerAudio.setSR(lsr, recvNs)
+		}
+	}
+}
+
+func (m *rtpMediaState) recordPeerRTP(ssrc uint32, seq uint16, rtpTS uint32, isVideo bool, raw []byte, now time.Time) int {
+	arrivalNs := now.UnixNano()
+	if isVideo {
+		m.peerVideo.recordRTP(ssrc, seq, rtpTS, arrivalNs, 90000)
+	} else {
+		m.peerAudio.recordRTP(ssrc, seq, rtpTS, arrivalNs, 48000)
+	}
+	if tcc, ok := extractWireTCC(raw); ok {
+		m.twccMu.Lock()
+		if len(m.twccSamples) >= 512 {
+			copy(m.twccSamples, m.twccSamples[len(m.twccSamples)-256:])
+			m.twccSamples = m.twccSamples[:256]
+		}
+		m.twccSamples = append(m.twccSamples, twccSample{seq: tcc, recvNs: now.UnixNano()})
+		n := len(m.twccSamples)
+		m.twccMu.Unlock()
+		return n
+	}
+	return m.twccSampleCount()
+}
+
+func (m *rtpMediaState) twccSampleCount() int {
+	m.twccMu.Lock()
+	n := len(m.twccSamples)
+	m.twccMu.Unlock()
+	return n
+}
+
+func (m *rtpMediaState) hasTWCCSamples() bool {
+	return m.twccSampleCount() > 0
+}
+
+func (m *rtpMediaState) drainTWCCSamples(maxCount int) []twccSample {
+	m.twccMu.Lock()
+	defer m.twccMu.Unlock()
+	if len(m.twccSamples) == 0 {
+		return nil
+	}
+	take := len(m.twccSamples)
+	if take > maxCount {
+		take = maxCount
+	}
+	out := make([]twccSample, take)
+	copy(out, m.twccSamples[:take])
+	remaining := copy(m.twccSamples, m.twccSamples[take:])
+	m.twccSamples = m.twccSamples[:remaining]
+	return out
+}
+
+func handleIncomingSRTCP(media *rtpMediaState, raw []byte, now time.Time, rx, prevRx *srtpContext, prevUntilNs int64) (uint32, bool) {
+	senderSSRC := binary.BigEndian.Uint32(raw[4:8])
+	plain, _, _, ok := decryptSRTCPCompoundWithCiphers(raw, rx, prevRx, now.UnixNano(), prevUntilNs)
+	if !ok {
+		return 0, false
+	}
+	if len(plain) >= 20 && plain[1] == PayloadTypeRTCPSR {
+		ntpMSW := binary.BigEndian.Uint32(plain[8:12])
+		ntpLSW := binary.BigEndian.Uint32(plain[12:16])
+		media.recordIncomingSR(senderSSRC, ntpMSW, ntpLSW, now)
+	}
+	return senderSSRC, true
+}
+
+func (m *rtpMediaState) lastAudioTimeNs() int64 {
+	m.audioMu.Lock()
+	v := m.lastAudioFrameNs
+	m.audioMu.Unlock()
+	return v
+}
+
+func nowOrDefault(fn func() time.Time) time.Time {
+	if fn != nil {
+		return fn()
+	}
+	return time.Now()
+}
+
+// absSendTime24 returns the RFC 5450 24-bit NTP 6.18 fixed-point timestamp (2^-18s resolution)
+// shifted by a per-session clock offset so client and server do not leak synchronized host clocks.
+func absSendTime24(t time.Time, offsetNs int64) uint32 {
+	t = t.Add(time.Duration(offsetNs))
+	sec := uint64(t.Unix()) + ntpUnixEpochOffset
+	nsec := uint64(t.Nanosecond())
+	frac := (nsec << 18) / 1_000_000_000
+	return uint32(((sec & 0x3F) << 18) | (frac & 0x3FFFF))
+}
+
+// wrapMediaRTPWithCipher encodes payload into an RFC 7714 AEAD AES-128-GCM SRTP packet
+// using the negotiated DTLS-SRTP session context tx.
+func wrapMediaRTPWithCipher(out []byte, payload []byte, media *rtpMediaState, now time.Time, forceAudio bool, explicitSameTS bool, explicitMarker *bool, tx *srtpContext) int {
+	return wrapMediaPacketWithCipher(out, payload, media, now, forceAudio, explicitSameTS, explicitMarker, false, tx)
+}
+
+func wrapMediaPacketWithCipher(out []byte, payload []byte, media *rtpMediaState, now time.Time, forceAudio bool, explicitSameTS bool, explicitMarker *bool, videoKeepalive bool, tx *srtpContext) int {
+	return wrapMediaPacketWithMeta(out, payload, media, now, forceAudio, explicitSameTS, explicitMarker, videoKeepalive, nil, tx)
+}
+
+func wrapMediaPacketWithMeta(out []byte, payload []byte, media *rtpMediaState, now time.Time, forceAudio bool, explicitSameTS bool, explicitMarker *bool, videoKeepalive bool, fragMeta *[2]byte, tx *srtpContext) int {
+	if tx == nil || tx.cipher == nil || len(payload) > len(out)-64 {
+		return 0
+	}
+	var roc uint32
+	var seq uint16
+	var ts uint32
+	var ssrc uint32
+	var headerExtLen int
+	var mediaPayloadOffset int
+	var totalLen int
+
+	out[0] = 0x80 | rtpFlagExtension // V=2, Extension=1 (0x90), P=0 by default
+
+	// RFC 8888 Transport-wide Sequence Number decoupled from RTP seq
+	tcc := uint16(atomic.AddUint32(&media.transportCCSeq, 1))
+
+	nowNs := now.UnixNano()
+	isSmallPayload := !forceAudio && len(payload) > 0 && len(payload) < 250
+	audioAvailable := forceAudio || (isSmallPayload && (media.lastAudioTimeNs() == 0 || nowNs-media.lastAudioTimeNs() >= int64(18*time.Millisecond)))
+
+	isVideo := videoKeepalive || explicitMarker != nil || (!audioAvailable && len(payload) > 0) || (!forceAudio && len(payload) >= 250)
+	if isVideo {
+		var frameID uint8
+		var marker, isContinuation bool
+		isKeepalive := videoKeepalive && explicitMarker == nil && len(payload) == 0
+		roc, seq, ts, frameID, marker, isContinuation = media.nextVideoFrame(now, len(payload), explicitMarker, explicitSameTS, isKeepalive)
+		ssrc = atomic.LoadUint32(&media.videoSSRC)
+
+		if marker {
+			out[1] = PayloadTypeVP8Video | 0x80 // Marker bit = 1 (0xE0)
+		} else {
+			out[1] = PayloadTypeVP8Video // Marker bit = 0 (0x60)
+		}
+
+		binary.BigEndian.PutUint16(out[2:4], seq)
+		binary.BigEndian.PutUint32(out[4:8], ts)
+		binary.BigEndian.PutUint32(out[8:12], ssrc)
+
+		// RFC 5285 One-Byte Header Extensions for Video with RFC 8843 BUNDLE MID (16 bytes at offset 12..28):
+		binary.BigEndian.PutUint16(out[12:14], rtpExtProfileOneByte)
+		binary.BigEndian.PutUint16(out[14:16], 3)
+		// ID=2, len=1 (2B): RFC 8888 Transport-wide Sequence Number
+		out[16] = 0x21
+		binary.BigEndian.PutUint16(out[17:19], tcc)
+		// ID=3, len=2 (3B): RFC 5450 / WebRTC Absolute Send Time (24-bit NTP 6.18 synchronized to peer clock)
+		absTS := absSendTime24(now, atomic.LoadInt64(&media.absTimeOffsetNs))
+		out[19] = 0x32
+		out[20] = byte(absTS >> 16)
+		out[21] = byte(absTS >> 8)
+		out[22] = byte(absTS)
+		// ID=4, len=0 (1B): RFC 8843 BUNDLE Media Stream Identification (MID="1" for video track)
+		out[23] = 0x40
+		out[24] = '1'
+		out[25] = 0x00 // padding to 32-bit boundary
+		out[26] = 0x00
+		out[27] = 0x00
+
+		headerExtLen = rtpHeaderLen + 16 // 28 bytes
+		if isContinuation {
+			out[28] = vp8ContinuationByte // S=0 continuation slice
+		} else {
+			out[28] = vp8DescriptorByte // S=1 start of partition
+		}
+		out[30] = frameID
+
+		if isKeepalive {
+			// Temporal static VP8 keepalive frame (I=1, T=1) inside encrypted plaintext -> 0-byte leak on unwrap
+			out[29] = vp8KeepaliveXByte
+			out[31] = byte(randIntn(4) << 6)
+			mediaPayloadOffset = 28 + 4
+			kvLen := media.nextVideoKeepaliveLen()
+			if mediaPayloadOffset+kvLen+16 > len(out) {
+				kvLen = 160
+			}
+			fillJunk(out[mediaPayloadOffset:mediaPayloadOffset+kvLen], seq, ts)
+			totalLen = mediaPayloadOffset + kvLen
+		} else if fragMeta != nil {
+			out[29] = vp8FragXByte
+			out[31] = fragMeta[0]
+			out[32] = fragMeta[1]
+			mediaPayloadOffset = 28 + 3 + rtpFragHeaderLen
+			copy(out[mediaPayloadOffset:], payload)
+			totalLen = mediaPayloadOffset + len(payload)
+		} else {
+			out[29] = vp8DataXByte
+			mediaPayloadOffset = 28 + 3
+			copy(out[mediaPayloadOffset:], payload)
+			totalLen = mediaPayloadOffset + len(payload)
+		}
+		payloadOctets := uint32(totalLen - headerExtLen)
+		return finishWrappedRTP(out, headerExtLen, totalLen, payloadOctets, ssrc, roc, seq, media, true, tx)
+	}
+
+	var levelByte byte
+	var keepaliveLen int
+	roc, seq, ts, levelByte, keepaliveLen = media.nextAudioMeta(now, len(payload))
+	ssrc = atomic.LoadUint32(&media.audioSSRC)
+
+	out[1] = PayloadTypeOpus // Audio (Marker=0)
+	binary.BigEndian.PutUint16(out[2:4], seq)
+	binary.BigEndian.PutUint32(out[4:8], ts)
+	binary.BigEndian.PutUint32(out[8:12], ssrc)
+
+	// RFC 5285 One-Byte Header Extensions for Audio with RFC 8843 BUNDLE MID (12 bytes at offset 12..24):
+	binary.BigEndian.PutUint16(out[12:14], rtpExtProfileOneByte)
+	binary.BigEndian.PutUint16(out[14:16], 2)
+	// ID=1, len=0 (1B): RFC 6464 Audio Level (organic speech/DTX envelope)
+	out[16] = 0x10
+	out[17] = levelByte
+	// ID=2, len=1 (2B): RFC 8888 Transport-wide Sequence Number
+	out[18] = 0x21
+	binary.BigEndian.PutUint16(out[19:21], tcc)
+	// ID=4, len=0 (1B): RFC 8843 BUNDLE Media Stream Identification (MID="0" for audio track)
+	out[21] = 0x40
+	out[22] = '0'
+	out[23] = 0x00 // padding to 32-bit boundary
+
+	headerExtLen = rtpHeaderLen + 12 // 24 bytes
+	mediaPayloadOffset = 24 + 1
+
+	var payloadOctets uint32
+	if len(payload) == 0 {
+		// Carry variable-size VBR comfort-noise/keepalive purely inside encrypted Opus payload (P=false like Chrome)
+		out[24] = opusKeepaliveTOCByte
+		if mediaPayloadOffset+keepaliveLen+16 > len(out) {
+			keepaliveLen = 16
+		}
+		fillJunk(out[mediaPayloadOffset:mediaPayloadOffset+keepaliveLen], seq, ts)
+		totalLen = mediaPayloadOffset + keepaliveLen
+		payloadOctets = uint32(totalLen - headerExtLen)
+	} else {
+		out[24] = opusTOCByte
+		copy(out[mediaPayloadOffset:], payload)
+		totalLen = mediaPayloadOffset + len(payload)
+		payloadOctets = uint32(totalLen - headerExtLen)
+	}
+	return finishWrappedRTP(out, headerExtLen, totalLen, payloadOctets, ssrc, roc, seq, media, false, tx)
+}
+
+func finishWrappedRTP(out []byte, headerExtLen, totalLen int, payloadOctets uint32, ssrc uint32, roc uint32, seq uint16, media *rtpMediaState, isVideo bool, tx *srtpContext) int {
+	if tx == nil || tx.cipher == nil {
+		return 0
+	}
+	plaintext := out[headerExtLen:totalLen]
+	aad := out[:headerExtLen]
+	sealed := tx.cipher.encrypt(out[headerExtLen:headerExtLen], plaintext, aad, ssrc, roc, seq)
+
+	if isVideo {
+		atomic.AddUint32(&media.txVideoPackets, 1)
+		atomic.AddUint32(&media.txVideoOctets, payloadOctets)
+	} else {
+		atomic.AddUint32(&media.txAudioPackets, 1)
+		atomic.AddUint32(&media.txAudioOctets, payloadOctets)
+	}
+	return headerExtLen + len(sealed)
+}
+
+// unwrapRTPPacketWithMetaCiphers decrypts and strips RTP/SRTP framing, header extensions, RFC 3550 padding,
+// and Opus/VP8 descriptors using the active (or grace-window previous) DTLS-SRTP receive context.
+func unwrapRTPPacketWithMetaCiphers(dst []byte, raw []byte, rx, prevRx *srtpContext, nowNs, prevUntilNs int64) (int, uint32, uint16, bool) {
+	return unwrapRTPPacketWithFrag(dst, raw, rx, prevRx, nil, nowNs, prevUntilNs)
+}
+
+func unwrapRTPPacketWithFrag(dst []byte, raw []byte, rx, prevRx *srtpContext, frag *rtpFragReassembler, nowNs, prevUntilNs int64) (int, uint32, uint16, bool) {
+	if rx == nil {
+		return 0, 0, 0, false
+	}
+	n := len(raw)
+	if n < rtpHeaderLen {
+		return 0, 0, 0, false
+	}
+
+	firstByte := raw[0]
+	pt := raw[1] & 0x7F
+	seq := binary.BigEndian.Uint16(raw[2:4])
+	ssrc := binary.BigEndian.Uint32(raw[8:12])
+
+	extLen := 0
+	if (firstByte&rtpFlagExtension) != 0 && n >= rtpHeaderLen+4 {
+		if binary.BigEndian.Uint16(raw[rtpHeaderLen:rtpHeaderLen+2]) == rtpExtProfileOneByte {
+			extWords := int(binary.BigEndian.Uint16(raw[rtpHeaderLen+2 : rtpHeaderLen+4]))
+			extLen = 4 + extWords*4
+		}
+	}
+
+	payloadStart := rtpHeaderLen + extLen
+	if n <= payloadStart+16 {
+		return 0, 0, 0, false
+	}
+
+	aad := raw[:payloadStart]
+	ciphertext := raw[payloadStart:n]
+	plainBuf := dst[:0]
+	decrypted, err := rx.decryptRTP(plainBuf, ciphertext, aad, ssrc, seq)
+	if err != nil && prevRx != nil && nowNs <= prevUntilNs {
+		decrypted, err = prevRx.decryptRTP(plainBuf, ciphertext, aad, ssrc, seq)
+	}
+	if err != nil {
+		return 0, 0, 0, false
+	}
+
+	plainStart := 0
+	plainEnd := len(decrypted)
+
+	// Handle RFC 3550 Padding (P-bit 0x20)
+	if (firstByte & rtpFlagPadding) != 0 {
+		if plainEnd <= 0 {
+			return 0, ssrc, seq, true
+		}
+		padLen := int(decrypted[plainEnd-1])
+		if padLen > 0 && padLen <= plainEnd {
+			plainEnd -= padLen
+		}
+	}
+
+	// Strip Opus TOC (0x78 data / 0xF8 CN keepalive) or VP8 3-byte descriptor (both S=1 Start 0x90 and S=0 Continuation 0x80)
+	if pt == PayloadTypeOpus && plainEnd > plainStart {
+		if decrypted[plainStart] == opusKeepaliveTOCByte {
+			return 0, ssrc, seq, true
+		}
+		if decrypted[plainStart] == opusTOCByte {
+			plainStart++
+		}
+	} else if (pt == PayloadTypeVP8Video || pt == 96) && plainEnd >= plainStart+3 && (decrypted[plainStart]&0xEF) == vp8ContinuationByte {
+		if decrypted[plainStart+1] == vp8KeepaliveXByte {
+			return 0, ssrc, seq, true
+		}
+		if decrypted[plainStart+1] == vp8FragXByte {
+			if frag == nil || plainEnd < plainStart+3+rtpFragHeaderLen {
+				return 0, ssrc, seq, true
+			}
+			fragID := decrypted[plainStart+3]
+			meta := decrypted[plainStart+4]
+			fragIdx := meta >> 4
+			fragTotal := meta & 0x0F
+			chunk := decrypted[plainStart+3+rtpFragHeaderLen : plainEnd]
+			reasmLen, ready := frag.push(dst, fragID, fragIdx, fragTotal, chunk, nowNs)
+			if !ready {
+				return 0, ssrc, seq, true
+			}
+			return reasmLen, ssrc, seq, true
+		}
+		plainStart += 3
+	}
+
+	payloadLen := plainEnd - plainStart
+	if payloadLen > 0 {
+		copy(dst, decrypted[plainStart:plainEnd])
+		return payloadLen, ssrc, seq, true
+	}
+	return 0, ssrc, seq, true
+}
+
+type mediaSchedule struct {
+	persona                callPersona
+	lastVideoTxNano        int64
+	nextVideoKeepaliveNano int64
+	nextRTCPNano           int64
+	nextTWCCNano           int64
+	lastTWCCSentNano       int64
+	rtcpAudioTurn          uint32
+}
+
+func (s *mediaSchedule) init(nowNano int64) {
+	s.persona.ensureInit()
+	atomic.StoreInt64(&s.nextVideoKeepaliveNano, nowNano+int64(randRange(s.persona.videoKeepaliveMinMs, s.persona.videoKeepaliveMaxMs))*int64(time.Millisecond))
+	atomic.StoreInt64(&s.nextRTCPNano, nowNano+int64(randRange(700, 1450))*int64(time.Millisecond))
+	atomic.StoreInt64(&s.nextTWCCNano, nowNano+int64(randRange(180, 320))*int64(time.Millisecond))
+}
+
+func (s *mediaSchedule) shouldSendAudioKeepalive(media *rtpMediaState, nowNs int64, isActive bool) bool {
+	s.persona.ensureInit()
+	minAudioGap := int64(randRange(s.persona.audioGapMinMs, s.persona.audioGapMaxMs)) * int64(time.Millisecond)
+	if isActive {
+		minAudioGap = int64(19 * time.Millisecond)
+	}
+	return nowNs-media.lastAudioTimeNs() >= minAudioGap
+}
+
+func (s *mediaSchedule) shouldSendVideoKeepalive(nowNs int64, isActive bool) bool {
+	s.persona.ensureInit()
+	nextVK := atomic.LoadInt64(&s.nextVideoKeepaliveNano)
+	if nextVK == 0 {
+		atomic.CompareAndSwapInt64(&s.nextVideoKeepaliveNano, 0, nowNs+int64(randRange(s.persona.videoKeepaliveMinMs, s.persona.videoKeepaliveMaxMs))*int64(time.Millisecond))
+		return false
+	}
+	if nowNs < nextVK {
+		return false
+	}
+	if isActive {
+		lastVid := atomic.LoadInt64(&s.lastVideoTxNano)
+		if lastVid != 0 && nowNs-lastVid < int64(70*time.Millisecond) {
+			atomic.CompareAndSwapInt64(&s.nextVideoKeepaliveNano, nextVK, lastVid+int64(randRange(75, 130))*int64(time.Millisecond))
+			return false
+		}
+		return atomic.CompareAndSwapInt64(&s.nextVideoKeepaliveNano, nextVK, nowNs+int64(randRange(75, 130))*int64(time.Millisecond))
+	}
+	return atomic.CompareAndSwapInt64(&s.nextVideoKeepaliveNano, nextVK, nowNs+int64(randRange(s.persona.videoKeepaliveMinMs, s.persona.videoKeepaliveMaxMs))*int64(time.Millisecond))
+}
+
+func (s *mediaSchedule) popScheduledControl(media *rtpMediaState, now time.Time, isActive bool, tx *srtpContext) (twccPkt, srPkt []byte) {
+	if tx == nil {
+		return nil, nil
+	}
+	nowNs := now.UnixNano()
+
+	nextTWCC := atomic.LoadInt64(&s.nextTWCCNano)
+	if nextTWCC == 0 {
+		atomic.CompareAndSwapInt64(&s.nextTWCCNano, 0, nowNs+int64(randRange(180, 320))*int64(time.Millisecond))
+	} else if nowNs >= nextTWCC {
+		twccGap := int64(randRange(800, 1500)) * int64(time.Millisecond)
+		if isActive {
+			twccGap = int64(randRange(180, 360)) * int64(time.Millisecond)
+		}
+		if atomic.CompareAndSwapInt64(&s.nextTWCCNano, nextTWCC, nowNs+twccGap) {
+			atomic.StoreInt64(&s.lastTWCCSentNano, nowNs)
+			twccPkt = buildSRTCPTransportCCFeedback(media, tx)
+		}
+	}
+
+	nextRTCP := atomic.LoadInt64(&s.nextRTCPNano)
+	if nextRTCP == 0 {
+		atomic.CompareAndSwapInt64(&s.nextRTCPNano, 0, nowNs+int64(randRange(700, 1450))*int64(time.Millisecond))
+		return twccPkt, nil
+	}
+	if nowNs >= nextRTCP {
+		gap := int64(randRange(2200, 3600)) * int64(time.Millisecond)
+		if isActive {
+			gap = int64(randRange(950, 1850)) * int64(time.Millisecond)
+		}
+		if atomic.CompareAndSwapInt64(&s.nextRTCPNano, nextRTCP, nowNs+gap) {
+			turnAudio := (atomic.AddUint32(&s.rtcpAudioTurn, 1) % 2) == 1
+			if !turnAudio && atomic.LoadUint32(&media.txVideoPackets) == 0 {
+				turnAudio = true
+			}
+			srPkt = buildSRTCPCompoundReport(media, now, turnAudio, !turnAudio && randBoolPct(45), tx)
+		}
+	}
+	return twccPkt, srPkt
+}
+
+func (s *mediaSchedule) maybeDynamicTWCC(media *rtpMediaState, queued int, nowNs int64, tx *srtpContext) []byte {
+	if queued < 16 || tx == nil {
+		return nil
+	}
+	prev := atomic.LoadInt64(&s.lastTWCCSentNano)
+	if nowNs-prev < int64(25*time.Millisecond) {
+		return nil
+	}
+	if !atomic.CompareAndSwapInt64(&s.lastTWCCSentNano, prev, nowNs) {
+		return nil
+	}
+	atomic.StoreInt64(&s.nextTWCCNano, nowNs+int64(randRange(120, 240))*int64(time.Millisecond))
+	return buildSRTCPTransportCCFeedback(media, tx)
+}
+
+func randomICEUsername() string {
+	var ufragBytes [8]byte
+	_, _ = rand.Read(ufragBytes[:])
+	return hex.EncodeToString(ufragBytes[0:4]) + ":" + hex.EncodeToString(ufragBytes[4:8])
+}
+
+func randomICEHostPriority() uint32 {
+	var b [1]byte
+	_, _ = rand.Read(b[:])
+	localPref := uint32(65535 - int(b[0]&0x07))
+	return (126 << 24) | (localPref << 8) | 255
+}
+
+func randomICETiebreaker() uint64 {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return binary.BigEndian.Uint64(b[:])
+}
+
+func buildSTUNBindingRequest(username, stunSecret string) ([]byte, error) {
+	return buildSTUNBindingRequestWithICE(username, stunSecret, randomICEHostPriority(), randomICETiebreaker())
+}
+
+func buildSTUNBindingRequestWithICE(username, stunSecret string, priority uint32, controlling uint64) ([]byte, error) {
+	var priBuf [4]byte
+	binary.BigEndian.PutUint32(priBuf[:], priority)
+	var ctrlBuf [8]byte
+	binary.BigEndian.PutUint64(ctrlBuf[:], controlling)
+	setters := []stun.Setter{
+		stun.TransactionID,
+		stun.BindingRequest,
+		stun.NewUsername(username),
+		&stun.RawAttribute{Type: stun.AttrPriority, Value: priBuf[:]},
+		&stun.RawAttribute{Type: stun.AttrICEControlling, Value: ctrlBuf[:]},
+	}
+	if stunSecret != "" {
+		setters = append(setters, stun.NewShortTermIntegrity(stunSecret))
+	}
+	setters = append(setters, stun.Fingerprint)
+	msg, err := stun.Build(setters...)
+	if err != nil {
+		return nil, err
+	}
+	return msg.Raw, nil
+}
+
