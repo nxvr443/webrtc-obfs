@@ -10,13 +10,13 @@ For the full `pion/dtls`-based implementation (including RTCP/TWCC compound repo
 
 None (Go standard library only, `go 1.25.0`).
 
-## Binary size delta
+## Binary size
 
-Measured with `GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w"` against a baseline importing `net`, `crypto/tls`, `crypto/ecdh`, and `crypto/ecdsa`:
+Measured with `GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath` (`go tool nm -size`) with both `ReadFrom` and `WriteTo` linked for client and server:
 
-- baseline: `3,104,952 bytes` (`3,032.18 KB`)
-- with `webrtc-obfs` (`mihomo-zerodep`): `3,145,912 bytes` (`3,072.18 KB`)
-- delta: **`+40,960 bytes` (`+40.00 KB`)**
+- compiled `webrtc-obfs` symbols (client + server): **`60,672 bytes` (`59.25 KB`)**
+- largest symbols: `dtlsLiteServer.handle` (`10.7 KB`), `dtlsLiteClient.handle` (`9.0 KB`), `ServerPacketConn.ReadFrom` (`4.8 KB`), `ClientPacketConn.ensureConnected` (`2.6 KB`), `wrapRTP` (`2.4 KB`)
+- no external dependencies (`crypto/x509`, `ecdh`, `ecdsa`, `aes`, `cipher`, `hmac`, `sha1`, `sha256`, and `crc32` are all Go stdlib and typically already linked by consumers like mihomo)
 
 ## Usage
 

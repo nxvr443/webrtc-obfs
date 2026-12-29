@@ -32,7 +32,9 @@ const (
 	dtlsHSHelloVerifyRequest = 3
 	dtlsHSCertificate        = 11
 	dtlsHSServerKeyExchange  = 12
+	dtlsHSCertificateRequest = 13
 	dtlsHSServerHelloDone    = 14
+	dtlsHSCertificateVerify  = 15
 	dtlsHSClientKeyExchange  = 16
 	dtlsHSFinished           = 20
 
@@ -540,10 +542,12 @@ type dtlsLiteClient struct {
 	recSeqE1     uint64
 	ecdhPriv     *ecdh.PrivateKey
 	serverPubKey *ecdsa.PublicKey
-	serverX25519 []byte
-	serverCertOK bool
-	done         bool
-	keys         *srtpKeyPair
+	serverX25519  []byte
+	serverCertOK  bool
+	certRequested bool
+	sentFlight3   bool
+	done          bool
+	keys          *srtpKeyPair
 }
 
 func newDTLSLiteClient() *dtlsLiteClient {
@@ -607,6 +611,9 @@ func (c *dtlsLiteClient) handle(datagram []byte) ([][]byte, error) {
 		}
 		switch hs.hsType {
 		case dtlsHSHelloVerifyRequest:
+			if c.sentFlight3 || len(c.transcript) > 0 {
+				continue
+			}
 			if len(hs.body) < 3 {
 				return nil, errDTLSBadRecord
 			}
@@ -624,6 +631,9 @@ func (c *dtlsLiteClient) handle(datagram []byte) ([][]byte, error) {
 			out = append(out, marshalDTLSRecord(dtlsContentHandshake, dtlsVer12, 0, seq, chHS))
 
 		case dtlsHSServerHello:
+			if c.sentFlight3 {
+				continue
+			}
 			sr, hasSRTP, hasEMS, err := parseServerHello(hs.body)
 			if err != nil {
 				return nil, err
@@ -636,6 +646,9 @@ func (c *dtlsLiteClient) handle(datagram []byte) ([][]byte, error) {
 			c.transcript = append(c.transcript, hs.raw...)
 
 		case dtlsHSCertificate:
+			if c.sentFlight3 {
+				continue
+			}
 			c.transcript = append(c.transcript, hs.raw...)
 			if len(hs.body) < 6 {
 				return nil, errDTLSBadRecord
@@ -656,6 +669,9 @@ func (c *dtlsLiteClient) handle(datagram []byte) ([][]byte, error) {
 			c.serverCertOK = true
 
 		case dtlsHSServerKeyExchange:
+			if c.sentFlight3 {
+				continue
+			}
 			c.transcript = append(c.transcript, hs.raw...)
 			if !c.serverCertOK || len(hs.body) < 4 {
 				return nil, errDTLSHandshake
@@ -682,7 +698,17 @@ func (c *dtlsLiteClient) handle(datagram []byte) ([][]byte, error) {
 				return nil, errDTLSHandshake
 			}
 
+		case dtlsHSCertificateRequest:
+			if c.sentFlight3 {
+				continue
+			}
+			c.certRequested = true
+			c.transcript = append(c.transcript, hs.raw...)
+
 		case dtlsHSServerHelloDone:
+			if c.sentFlight3 {
+				continue
+			}
 			c.transcript = append(c.transcript, hs.raw...)
 			if len(c.serverX25519) == 0 {
 				return nil, errDTLSHandshake
@@ -702,6 +728,33 @@ func (c *dtlsLiteClient) handle(datagram []byte) ([][]byte, error) {
 			}
 			c.ecdhPriv = priv
 
+			flight := make([]byte, 0, 768)
+
+			var clientPriv *ecdsa.PrivateKey
+			if c.certRequested {
+				certDER, privKey, cerr := generateEphemeralCert()
+				if cerr != nil {
+					return nil, cerr
+				}
+				clientPriv = privKey
+				cl := len(certDER)
+				certBody := make([]byte, 6+cl)
+				total := cl + 3
+				certBody[0] = byte(total >> 16)
+				certBody[1] = byte(total >> 8)
+				certBody[2] = byte(total)
+				certBody[3] = byte(cl >> 16)
+				certBody[4] = byte(cl >> 8)
+				certBody[5] = byte(cl)
+				copy(certBody[6:], certDER)
+				certHS := marshalDTLSHandshake(dtlsHSCertificate, c.msgSeq, certBody)
+				c.msgSeq++
+				c.transcript = append(c.transcript, certHS...)
+				seqCert := c.recSeqE0
+				c.recSeqE0++
+				flight = append(flight, marshalDTLSRecord(dtlsContentHandshake, dtlsVer12, 0, seqCert, certHS)...)
+			}
+
 			myPub := priv.PublicKey().Bytes()
 			ckeBody := make([]byte, 1+len(myPub))
 			ckeBody[0] = byte(len(myPub))
@@ -709,11 +762,33 @@ func (c *dtlsLiteClient) handle(datagram []byte) ([][]byte, error) {
 			ckeHS := marshalDTLSHandshake(dtlsHSClientKeyExchange, c.msgSeq, ckeBody)
 			c.msgSeq++
 			c.transcript = append(c.transcript, ckeHS...)
+			seqCKE := c.recSeqE0
+			c.recSeqE0++
+			flight = append(flight, marshalDTLSRecord(dtlsContentHandshake, dtlsVer12, 0, seqCKE, ckeHS)...)
 
+			// RFC 7627: Extended Master Secret session_hash ends at ClientKeyExchange (before CertificateVerify).
 			c.masterSecret = deriveMasterSecret(pms, c.clientRandom, c.serverRandom, c.transcript, c.useEMS)
 			c.aead, err = newDTLSAEAD(c.masterSecret, c.clientRandom, c.serverRandom)
 			if err != nil {
 				return nil, err
+			}
+
+			if clientPriv != nil {
+				digest := sha256.Sum256(c.transcript)
+				sig, serr := ecdsa.SignASN1(rand.Reader, clientPriv, digest[:])
+				if serr != nil {
+					return nil, serr
+				}
+				cvBody := make([]byte, 4+len(sig))
+				binary.BigEndian.PutUint16(cvBody[0:2], tlsSigECDSASecp256r1SHA256)
+				binary.BigEndian.PutUint16(cvBody[2:4], uint16(len(sig)))
+				copy(cvBody[4:], sig)
+				cvHS := marshalDTLSHandshake(dtlsHSCertificateVerify, c.msgSeq, cvBody)
+				c.msgSeq++
+				c.transcript = append(c.transcript, cvHS...)
+				seqCV := c.recSeqE0
+				c.recSeqE0++
+				flight = append(flight, marshalDTLSRecord(dtlsContentHandshake, dtlsVer12, 0, seqCV, cvHS)...)
 			}
 
 			vd := finishedVerifyData(c.masterSecret, "client finished", c.transcript)
@@ -721,17 +796,14 @@ func (c *dtlsLiteClient) handle(datagram []byte) ([][]byte, error) {
 			c.msgSeq++
 			c.transcript = append(c.transcript, finHS...)
 
-			seq0 := c.recSeqE0
-			c.recSeqE0++
 			seqCCS := c.recSeqE0
 			c.recSeqE0++
 			seqFin := c.recSeqE1
 			c.recSeqE1++
 
-			flight := make([]byte, 0, 256)
-			flight = append(flight, marshalDTLSRecord(dtlsContentHandshake, dtlsVer12, 0, seq0, ckeHS)...)
 			flight = append(flight, marshalDTLSRecord(dtlsContentCCS, dtlsVer12, 0, seqCCS, []byte{1})...)
 			flight = append(flight, c.aead.sealFinished(true, 1, seqFin, finHS)...)
+			c.sentFlight3 = true
 			out = append(out, flight)
 		}
 	}
@@ -840,8 +912,8 @@ func (s *dtlsLiteServer) handle(clientKey string, datagram []byte) ([][]byte, er
 				hvrBody[0], hvrBody[1] = 0xFE, 0xFD
 				hvrBody[2] = byte(len(wantCookie))
 				copy(hvrBody[3:], wantCookie)
-				hvrHS := marshalDTLSHandshake(dtlsHSHelloVerifyRequest, s.msgSeq, hvrBody)
-				s.msgSeq++
+				hvrHS := marshalDTLSHandshake(dtlsHSHelloVerifyRequest, 0, hvrBody)
+				s.msgSeq = 1
 				seq := s.recSeqE0
 				s.recSeqE0++
 				out = append(out, marshalDTLSRecord(dtlsContentHandshake, dtlsVer12, 0, seq, hvrHS))
