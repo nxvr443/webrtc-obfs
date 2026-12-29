@@ -8,7 +8,7 @@ For the full `pion/dtls`-based implementation (including RTCP/TWCC compound repo
 
 ## Dependencies
 
-None (Go standard library only, `go 1.25.0`).
+None (Go standard library only, `go 1.20`).
 
 ## Binary size
 
