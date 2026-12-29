@@ -376,14 +376,17 @@ func (s *ServerPacketConn) Close() error {
 // ClientPacketConn wraps a net.PacketConn with zero-dep STUN + DTLS 1.2 + SRTP framing.
 type ClientPacketConn struct {
 	net.PacketConn
-	secret  string
-	iceUser string
-	media   rtpState
-	keys    atomic.Pointer[srtpKeyPair]
+	secret   string
+	iceUser  string
+	media    rtpState
+	keys     atomic.Pointer[srtpKeyPair]
+	peerAddr atomic.Value // net.Addr
+	lastTxNs atomic.Int64
 
 	hsMu      sync.Mutex
 	hsDone    chan struct{}
 	dtls      *dtlsLiteClient
+	kaOnce    sync.Once
 	closeOnce sync.Once
 	closeCh   chan struct{}
 }
@@ -400,6 +403,29 @@ func WrapClientPacketConnWithConfig(conn net.PacketConn, cfg ClientConfig) *Clie
 	}
 	c.media.init()
 	return c
+}
+
+func (c *ClientPacketConn) keepaliveLoop() {
+	t := time.NewTicker(20 * time.Millisecond)
+	defer t.Stop()
+	for {
+		select {
+		case <-c.closeCh:
+			return
+		case <-t.C:
+			kp := c.keys.Load()
+			addr, _ := c.peerAddr.Load().(net.Addr)
+			if kp == nil || addr == nil {
+				continue
+			}
+			nowNs := time.Now().UnixNano()
+			if nowNs-c.lastTxNs.Load() < int64(20*time.Millisecond) {
+				continue
+			}
+			_ = writeWrapped(c.PacketConn, addr, nil, &c.media, kp.tx)
+			c.lastTxNs.Store(nowNs)
+		}
+	}
 }
 
 func (c *ClientPacketConn) ensureConnected(addr net.Addr) error {
@@ -473,7 +499,10 @@ func (c *ClientPacketConn) ensureConnected(addr net.Addr) error {
 		}
 		if c.dtls.done && c.dtls.keys != nil {
 			c.keys.Store(c.dtls.keys)
+			c.peerAddr.Store(addr)
+			c.lastTxNs.Store(time.Now().UnixNano())
 			_ = c.PacketConn.SetReadDeadline(time.Time{})
+			c.kaOnce.Do(func() { go c.keepaliveLoop() })
 			c.hsMu.Unlock()
 			return nil
 		}
@@ -494,6 +523,8 @@ func (c *ClientPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	if err := writeWrapped(c.PacketConn, addr, p, &c.media, kp.tx); err != nil {
 		return 0, err
 	}
+	c.peerAddr.Store(addr)
+	c.lastTxNs.Store(time.Now().UnixNano())
 	return len(p), nil
 }
 

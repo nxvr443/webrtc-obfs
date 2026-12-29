@@ -14,7 +14,7 @@ None (Go standard library only, `go 1.25.0`).
 
 Measured with `GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath` (`go tool nm -size`) with both `ReadFrom` and `WriteTo` linked for client and server:
 
-- compiled `webrtc-obfs` symbols (client + server): **`60,672 bytes` (`59.25 KB`)**
+- compiled `webrtc-obfs` symbols (client + server, incl. idle Opus keepalive): **`65,348 bytes` (`63.82 KB`)**
 - largest symbols: `dtlsLiteServer.handle` (`10.7 KB`), `dtlsLiteClient.handle` (`9.0 KB`), `ServerPacketConn.ReadFrom` (`4.8 KB`), `ClientPacketConn.ensureConnected` (`2.6 KB`), `wrapRTP` (`2.4 KB`)
 - no external dependencies (`crypto/x509`, `ecdh`, `ecdsa`, `aes`, `cipher`, `hmac`, `sha1`, `sha256`, and `crc32` are all Go stdlib and typically already linked by consumers like mihomo)
 

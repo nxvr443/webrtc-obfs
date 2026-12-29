@@ -3,6 +3,7 @@ package webrtcobfs
 import (
 	"bytes"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -347,4 +348,59 @@ func TestPortHopMigrationAliasRedirect(t *testing.T) {
 		t.Fatal("ghost addr leaked into sessions")
 	}
 	_ = newAddr
+}
+
+func TestClientOpusKeepaliveWhenIdle(t *testing.T) {
+	secret := DeriveSTUNSecret("ka-secret")
+	srvRaw, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen server: %v", err)
+	}
+	defer srvRaw.Close()
+
+	cliRaw, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen client: %v", err)
+	}
+	defer cliRaw.Close()
+
+	var opusCount atomic.Int32
+	cliRec := &recordingPacketConn{
+		PacketConn: cliRaw,
+		onWrite: func(p []byte, _ net.Addr) {
+			if len(p) > 2 && p[0] >= 0x80 && p[0] <= 0xBF && (p[1]&0x7F) == PayloadTypeOpus {
+				opusCount.Add(1)
+			}
+		},
+	}
+
+	srv := WrapServerPacketConnWithConfig(srvRaw, ServerConfig{
+		Strict:      true,
+		STUNSecrets: []string{secret},
+	})
+	defer srv.Close()
+
+	cli := WrapClientPacketConnWithConfig(cliRec, ClientConfig{
+		STUNSecret: secret,
+	})
+	defer cli.Close()
+
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			if _, _, err := srv.ReadFrom(buf); err != nil {
+				return
+			}
+		}
+	}()
+
+	if _, err := cli.WriteTo([]byte("ping"), srvRaw.LocalAddr()); err != nil {
+		t.Fatalf("WriteTo: %v", err)
+	}
+	// Wait long enough for at least 2 idle 20ms Opus keepalives.
+	time.Sleep(100 * time.Millisecond)
+	_ = cli.Close()
+	if got := opusCount.Load(); got < 2 {
+		t.Fatalf("expected idle Opus keepalives (>=2), got %d", got)
+	}
 }
