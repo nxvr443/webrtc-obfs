@@ -1,431 +1,239 @@
 package webrtcobfs
 
 import (
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"hash/crc32"
 	"net"
-	"sync"
-	"sync/atomic"
-	"syscall"
-	"time"
 )
 
-type clientSession struct {
-	iceUser      atomic.Pointer[string]
-	mode         uint32 // stores clientProtocolMode atomically
-	state        uint32 // stores clientSessionState atomically
-	keySwapMu    sync.RWMutex
-	srtp         atomic.Pointer[srtpPair]
-	media        rtpMediaState
-	sched        mediaSchedule
-	remoteAddr   atomic.Value // stores remoteAddrBox
-	lastSeenNano int64
-	lastRTPNano  int64
-	lastStunSec   int64
-	stunCount     uint32
-	markerTimerMu sync.Mutex
-	markerTimer   *time.Timer
+const (
+	stunHeaderLen      = 20
+	stunMagicCookie    = 0x2112A442
+	stunFingerprintXOR = 0x5354554E
+
+	stunTypeBindingRequest  = 0x0001
+	stunTypeBindingResponse = 0x0101
+
+	stunAttrUsername         = 0x0006
+	stunAttrMessageIntegrity = 0x0008
+	stunAttrXORMappedAddress = 0x0020
+	stunAttrPriority         = 0x0024
+	stunAttrFingerprint      = 0x8028
+	stunAttrICEControlling   = 0x802A
+)
+
+var (
+	errSTUNInvalid = errors.New("webrtcobfs: invalid stun packet")
+)
+
+type stunMsg struct {
+	msgType   uint16
+	txID      [12]byte
+	username  string
+	hasUser   bool
+	hasMI     bool
+	miOffset  int
+	miValue   [20]byte
+	xorAddrIP net.IP
+	xorPort   int
+	raw       []byte
 }
 
-func (sess *clientSession) getICEUser() string {
-	p := sess.iceUser.Load()
-	if p == nil {
-		return ""
-	}
-	return *p
+// DeriveSTUNSecret derives a domain-separated short-term ICE/STUN secret from a shared password.
+func DeriveSTUNSecret(password string) string {
+	h := hmac.New(sha256.New, []byte("aetheria-webrtc-stun-v1"))
+	h.Write([]byte(password))
+	return hex.EncodeToString(h.Sum(nil))
 }
 
-func (sess *clientSession) setICEUser(u string) {
-	sess.iceUser.Store(&u)
+func isSTUNPacket(b []byte) bool {
+	return len(b) >= stunHeaderLen &&
+		b[0] <= 0x03 &&
+		binary.BigEndian.Uint32(b[4:8]) == stunMagicCookie
 }
 
-func (sess *clientSession) armMarkerTimer(server *ServerPacketConn, addr net.Addr) {
-	sess.markerTimerMu.Lock()
-	if sess.markerTimer != nil {
-		sess.markerTimer.Stop()
+func parseSTUN(raw []byte) (stunMsg, error) {
+	var m stunMsg
+	if len(raw) < stunHeaderLen {
+		return m, errSTUNInvalid
 	}
-	sess.markerTimer = time.AfterFunc(sess.media.persona.markerDuration(), func() {
-		sess.flushVideoMarker(server, addr)
-	})
-	sess.markerTimerMu.Unlock()
-}
-
-func (sess *clientSession) stopMarkerTimer() {
-	sess.markerTimerMu.Lock()
-	if sess.markerTimer != nil {
-		sess.markerTimer.Stop()
-		sess.markerTimer = nil
+	msgLen := int(binary.BigEndian.Uint16(raw[2:4]))
+	if msgLen%4 != 0 || stunHeaderLen+msgLen > len(raw) {
+		return m, errSTUNInvalid
 	}
-	sess.markerTimerMu.Unlock()
-}
-
-func (sess *clientSession) flushVideoMarker(server *ServerPacketConn, addr net.Addr) {
-	if sess.media.isFrameClosed() {
-		return
+	if binary.BigEndian.Uint32(raw[4:8]) != stunMagicCookie {
+		return m, errSTUNInvalid
 	}
-	explicitTrue := true
-	_ = server.sendWrappedRTP(nil, addr, sess, false, true, &explicitTrue, true, false)
-}
+	m.msgType = binary.BigEndian.Uint16(raw[0:2])
+	copy(m.txID[:], raw[8:20])
+	m.raw = raw[:stunHeaderLen+msgLen]
 
-type udpLikePacketConn interface {
-	net.PacketConn
-	SyscallConn() (syscall.RawConn, error)
-	SetReadBuffer(int) error
-	SetWriteBuffer(int) error
-}
-
-var rtpBufferPool = sync.Pool{
-	New: func() any {
-		b := make([]byte, udpBufferSize)
-		return &b
-	},
-}
-
-// fillJunk fills a buffer with cryptographically secure random bytes to match Opus VBR / VP8 padding entropy.
-func fillJunk(buf []byte, seq uint16, ts uint32) {
-	_, _ = rand.Read(buf)
-	if len(buf) >= 6 {
-		buf[0] ^= byte(seq >> 8)
-		buf[1] ^= byte(seq)
-		buf[2] ^= byte(ts >> 24)
-		buf[3] ^= byte(ts >> 16)
-		buf[4] ^= byte(ts >> 8)
-		buf[5] ^= byte(ts)
-	}
-}
-
-// sealSRTCPPacketWithCipher encrypts a plain RTCP or Compound RTCP packet according to RFC 7714 Section 9.2:
-// Header(8B) || Ciphertext || AuthTag(16B) || ESRTCP_Trailer(4B).
-func sealSRTCPPacketWithCipher(compound []byte, senderSSRC, srtcpIndex uint32, tx *srtpContext) []byte {
-	if tx == nil || tx.cipher == nil {
-		return nil
-	}
-	var trailer [4]byte
-	binary.BigEndian.PutUint32(trailer[:], 0x80000000|(srtcpIndex&0x7FFFFFFF))
-
-	// AAD = first 8 bytes of RTCP header || 4-byte ESRTCP word (RFC 7714 Section 9.2)
-	var aad [12]byte
-	copy(aad[:8], compound[:8])
-	copy(aad[8:], trailer[:])
-
-	nonce := tx.cipher.computeSRTCPNonce(senderSSRC, srtcpIndex)
-	cipherAndTag := tx.cipher.aead.Seal(nil, nonce[:], compound[8:], aad[:])
-
-	out := make([]byte, 8+len(cipherAndTag)+4)
-	copy(out[0:8], compound[0:8])
-	copy(out[8:8+len(cipherAndTag)], cipherAndTag)
-	copy(out[8+len(cipherAndTag):], trailer[:])
-	return out
-}
-
-// decryptSRTCPCompoundWithCiphers verifies and decrypts an RFC 7714 Section 9.2 SRTCP packet,
-// returning the reconstructed plaintext compound RTCP buffer and SRTCP index.
-func decryptSRTCPCompoundWithCiphers(raw []byte, rx, prevRx *srtpContext, nowNs, prevUntilNs int64) (compound []byte, srtcpIndex uint32, eFlag bool, ok bool) {
-	if rx == nil || rx.cipher == nil {
-		return nil, 0, false, false
-	}
-	if len(raw) < 8+16+4 {
-		return nil, 0, false, false
-	}
-	senderSSRC := binary.BigEndian.Uint32(raw[4:8])
-	trailer := raw[len(raw)-4:]
-	trailerWord := binary.BigEndian.Uint32(trailer)
-	eFlag = (trailerWord & 0x80000000) != 0
-	srtcpIndex = trailerWord & 0x7FFFFFFF
-	if !eFlag {
-		return nil, srtcpIndex, false, false
-	}
-
-	var aad [12]byte
-	copy(aad[:8], raw[:8])
-	copy(aad[8:], trailer)
-
-	nonce := rx.cipher.computeSRTCPNonce(senderSSRC, srtcpIndex)
-	plainBody, err := rx.cipher.aead.Open(nil, nonce[:], raw[8:len(raw)-4], aad[:])
-	if err != nil && prevRx != nil && prevRx.cipher != nil && nowNs <= prevUntilNs {
-		nonce = prevRx.cipher.computeSRTCPNonce(senderSSRC, srtcpIndex)
-		plainBody, err = prevRx.cipher.aead.Open(nil, nonce[:], raw[8:len(raw)-4], aad[:])
-	}
-	if err != nil {
-		return nil, srtcpIndex, true, false
-	}
-
-	full := make([]byte, 8+len(plainBody))
-	copy(full[:8], raw[:8])
-	copy(full[8:], plainBody)
-	return full, srtcpIndex, true, true
-}
-
-// buildRTCPTransportCCPayload constructs an RFC 8888 / draft-holmer RTPFB Transport-Wide
-// Congestion Control feedback packet (PT=205, FMT=15) from recently received peer RTP packets.
-func buildRTCPTransportCCPayload(media *rtpMediaState, senderSSRC uint32, mediaSSRC uint32) []byte {
-	samples := media.drainTWCCSamples(96)
-	if len(samples) == 0 {
-		return nil
-	}
-	for i := 1; i < len(samples); i++ {
-		for j := i; j > 0 && int16(samples[j].seq-samples[j-1].seq) < 0; j-- {
-			samples[j], samples[j-1] = samples[j-1], samples[j]
+	off := stunHeaderLen
+	end := stunHeaderLen + msgLen
+	for off+4 <= end {
+		attrType := binary.BigEndian.Uint16(m.raw[off : off+2])
+		attrLen := int(binary.BigEndian.Uint16(m.raw[off+2 : off+4]))
+		valStart := off + 4
+		valEnd := valStart + attrLen
+		if valEnd > end {
+			return m, errSTUNInvalid
 		}
-	}
-	dedup := samples[:0]
-	for _, s := range samples {
-		if len(dedup) > 0 && dedup[len(dedup)-1].seq == s.seq {
-			continue
-		}
-		if len(dedup) > 0 && uint16(s.seq-dedup[0].seq) >= 96 {
-			break
-		}
-		dedup = append(dedup, s)
-	}
-	if len(dedup) == 0 {
-		return nil
-	}
-
-	baseSeq := dedup[0].seq
-	statusCount := int(uint16(dedup[len(dedup)-1].seq-baseSeq)) + 1
-
-	refUnit64 := dedup[0].recvNs / 64_000_000
-	refTime24 := uint32(refUnit64) & 0x00FFFFFF
-	prevQuantNs := refUnit64 * 64_000_000
-
-	symbols := make([]byte, statusCount)
-	var deltas []byte
-	allSmallDelta := true
-
-	si := 0
-	for slot := 0; slot < statusCount; slot++ {
-		targetSeq := baseSeq + uint16(slot)
-		if si < len(dedup) && dedup[si].seq == targetSeq {
-			deltaTicks := (dedup[si].recvNs - prevQuantNs) / 250_000
-			if deltaTicks >= 0 && deltaTicks <= 255 {
-				symbols[slot] = 1 // received, small delta (1 byte)
-				deltas = append(deltas, byte(deltaTicks))
-				prevQuantNs += deltaTicks * 250_000
-			} else {
-				allSmallDelta = false
-				if deltaTicks < -32768 {
-					deltaTicks = -32768
-				} else if deltaTicks > 32767 {
-					deltaTicks = 32767
+		val := m.raw[valStart:valEnd]
+		switch attrType {
+		case stunAttrUsername:
+			m.username = string(val)
+			m.hasUser = true
+		case stunAttrMessageIntegrity:
+			if attrLen != 20 {
+				return m, errSTUNInvalid
+			}
+			m.hasMI = true
+			m.miOffset = off
+			copy(m.miValue[:], val)
+		case stunAttrXORMappedAddress:
+			if len(val) >= 8 && val[1] == 0x01 {
+				m.xorPort = int(binary.BigEndian.Uint16(val[2:4]) ^ uint16(stunMagicCookie>>16))
+				var ip [4]byte
+				binary.BigEndian.PutUint32(ip[:], binary.BigEndian.Uint32(val[4:8])^stunMagicCookie)
+				m.xorAddrIP = net.IPv4(ip[0], ip[1], ip[2], ip[3])
+			} else if len(val) >= 20 && val[1] == 0x02 {
+				m.xorPort = int(binary.BigEndian.Uint16(val[2:4]) ^ uint16(stunMagicCookie>>16))
+				ip := make(net.IP, 16)
+				var mask [16]byte
+				binary.BigEndian.PutUint32(mask[0:4], stunMagicCookie)
+				copy(mask[4:16], m.txID[:])
+				for i := 0; i < 16; i++ {
+					ip[i] = val[4+i] ^ mask[i]
 				}
-				symbols[slot] = 2 // received, large/negative delta (2 bytes)
-				var d2 [2]byte
-				binary.BigEndian.PutUint16(d2[:], uint16(int16(deltaTicks)))
-				deltas = append(deltas, d2[0], d2[1])
-				prevQuantNs += deltaTicks * 250_000
+				m.xorAddrIP = ip
 			}
-			si++
-		} else {
-			allSmallDelta = false
-			symbols[slot] = 0 // not received
-		}
-	}
-
-	var chunks []byte
-	if allSmallDelta && statusCount <= 0x1FFF {
-		var c [2]byte
-		binary.BigEndian.PutUint16(c[:], uint16(0x2000)|uint16(statusCount))
-		chunks = append(chunks, c[0], c[1])
-	} else {
-		for i := 0; i < statusCount; i += 7 {
-			word := uint16(0xC000)
-			for j := 0; j < 7 && i+j < statusCount; j++ {
-				word |= uint16(symbols[i+j]&0x03) << uint(12-2*j)
+		case stunAttrFingerprint:
+			if attrLen != 4 {
+				return m, errSTUNInvalid
 			}
-			var c [2]byte
-			binary.BigEndian.PutUint16(c[:], word)
-			chunks = append(chunks, c[0], c[1])
+			want := crc32.ChecksumIEEE(m.raw[:off]) ^ stunFingerprintXOR
+			if binary.BigEndian.Uint32(val) != want {
+				return m, errSTUNInvalid
+			}
 		}
+		pad := (4 - (attrLen % 4)) % 4
+		off = valEnd + pad
 	}
-
-	rawLen := 20 + len(chunks) + len(deltas)
-	padLen := (4 - (rawLen % 4)) % 4
-	totalLen := rawLen + padLen
-	pkt := make([]byte, totalLen)
-
-	pkt[0] = 0x8F // V=2, FMT=15 (Transport-Wide CC Feedback)
-	if padLen > 0 {
-		pkt[0] |= rtpFlagPadding
-		pkt[totalLen-1] = byte(padLen)
-	}
-	pkt[1] = PayloadTypeRTCPRTPFB
-	binary.BigEndian.PutUint16(pkt[2:4], uint16(totalLen/4-1))
-	binary.BigEndian.PutUint32(pkt[4:8], senderSSRC)
-	binary.BigEndian.PutUint32(pkt[8:12], mediaSSRC)
-	binary.BigEndian.PutUint16(pkt[12:14], baseSeq)
-	binary.BigEndian.PutUint16(pkt[14:16], uint16(statusCount))
-	pkt[16] = byte(refTime24 >> 16)
-	pkt[17] = byte(refTime24 >> 8)
-	pkt[18] = byte(refTime24)
-	pkt[19] = uint8(atomic.AddUint32(&media.twccFbCount, 1) - 1)
-
-	copy(pkt[20:], chunks)
-	copy(pkt[20+len(chunks):], deltas)
-	return pkt
+	return m, nil
 }
 
-// buildSRTCPTransportCCFeedback emits a standalone RFC 5506 Reduced-Size SRTCP
-// RTPFB Transport-Wide Congestion Control feedback packet (PT=205, FMT=15).
-func buildSRTCPTransportCCFeedback(media *rtpMediaState, tx *srtpContext) []byte {
-	if tx == nil {
-		return nil
+// verifyIntegrity verifies RFC 5389 MESSAGE-INTEGRITY using HMAC-SHA1 over the header
+// (with length adjusted to end right after MESSAGE-INTEGRITY) and preceding attributes.
+func (m *stunMsg) verifyIntegrity(secret string) bool {
+	if !m.hasMI || secret == "" {
+		return false
 	}
-	senderSSRC := atomic.LoadUint32(&media.videoSSRC)
-	if atomic.LoadUint32(&media.txVideoPackets) == 0 || senderSSRC == 0 {
-		senderSSRC = atomic.LoadUint32(&media.audioSSRC)
+	// Length up to and including the 24-byte MESSAGE-INTEGRITY attribute.
+	adjLen := m.miOffset + 24 - stunHeaderLen
+	if adjLen < 0 || m.miOffset > len(m.raw) {
+		return false
 	}
-	mediaSSRC := atomic.LoadUint32(&media.peerVideo.ssrc)
-	if mediaSSRC == 0 {
-		mediaSSRC = atomic.LoadUint32(&media.peerAudio.ssrc)
-	}
-	if senderSSRC == 0 || mediaSSRC == 0 {
-		return nil
-	}
-	twcc := buildRTCPTransportCCPayload(media, senderSSRC, mediaSSRC)
-	if len(twcc) == 0 {
-		return nil
-	}
-	srtcpIndex := atomic.AddUint32(&media.srtcpIndex, 1)
-	return sealSRTCPPacketWithCipher(twcc, senderSSRC, srtcpIndex, tx)
+	h := hmac.New(sha1.New, []byte(secret))
+	var hdr [stunHeaderLen]byte
+	copy(hdr[:], m.raw[:stunHeaderLen])
+	binary.BigEndian.PutUint16(hdr[2:4], uint16(adjLen))
+	h.Write(hdr[:])
+	h.Write(m.raw[stunHeaderLen:m.miOffset])
+	return hmac.Equal(h.Sum(nil), m.miValue[:])
 }
 
-func extrapolateRTPTS(baseTS uint32, baseNs, nowNs int64, clockHz uint64) uint32 {
-	if baseNs == 0 || nowNs <= baseNs {
-		return baseTS
+func appendSTUNAttr(buf []byte, attrType uint16, val []byte) []byte {
+	var ah [4]byte
+	binary.BigEndian.PutUint16(ah[0:2], attrType)
+	binary.BigEndian.PutUint16(ah[2:4], uint16(len(val)))
+	buf = append(buf, ah[:]...)
+	buf = append(buf, val...)
+	for pad := (4 - (len(val) % 4)) % 4; pad > 0; pad-- {
+		buf = append(buf, 0)
 	}
-	elapsedNs := nowNs - baseNs
-	if elapsedNs > int64(24*time.Hour) {
-		return baseTS
-	}
-	return baseTS + uint32((uint64(elapsedNs)*clockHz)/1_000_000_000)
+	return buf
 }
 
-func (m *rtpMediaState) snapshotRTCPClock(trackAudio bool, now time.Time) (senderSSRC, rtpTS, txPkts, txOcts uint32, cname [16]byte) {
-	nowNs := now.UnixNano()
-	if trackAudio {
-		senderSSRC = atomic.LoadUint32(&m.audioSSRC)
-		txPkts = atomic.LoadUint32(&m.txAudioPackets)
-		txOcts = atomic.LoadUint32(&m.txAudioOctets)
-		m.audioMu.Lock()
-		baseTS := atomic.LoadUint32(&m.audioTS)
-		baseNs := m.lastAudioTSNano
-		m.audioMu.Unlock()
-		rtpTS = extrapolateRTPTS(baseTS, baseNs, nowNs, 48000)
-
-		m.videoMu.Lock()
-		cname = m.cname
-		m.videoMu.Unlock()
-		return
-	}
-	senderSSRC = atomic.LoadUint32(&m.videoSSRC)
-	txPkts = atomic.LoadUint32(&m.txVideoPackets)
-	txOcts = atomic.LoadUint32(&m.txVideoOctets)
-	m.videoMu.Lock()
-	baseTS := atomic.LoadUint32(&m.videoTS)
-	baseNs := m.lastVideoTSNano
-	cname = m.cname
-	m.videoMu.Unlock()
-	rtpTS = extrapolateRTPTS(baseTS, baseNs, nowNs, 90000)
-	return
+func appendSTUNIntegrity(buf []byte, secret string) []byte {
+	adjLen := len(buf) + 24 - stunHeaderLen
+	binary.BigEndian.PutUint16(buf[2:4], uint16(adjLen))
+	h := hmac.New(sha1.New, []byte(secret))
+	h.Write(buf)
+	sum := h.Sum(nil)
+	return appendSTUNAttr(buf, stunAttrMessageIntegrity, sum)
 }
 
-// buildSRTCPCompoundReport builds an RFC 3550 Section 6.1/6.4.1 Compound RTCP packet
-// for either the audio or video SSRC: SR (PT=200) + SDES CNAME (PT=202) and optional
-// draft-holmer RTPFB Transport-CC Feedback (PT=205, FMT=15), encrypted per RFC 7714 Section 9.2.
-func buildSRTCPCompoundReport(media *rtpMediaState, now time.Time, trackAudio bool, includeFeedback bool, tx *srtpContext) []byte {
-	if tx == nil {
-		return nil
-	}
-	senderSSRC, rtpTS, txPkts, txOcts, cname := media.snapshotRTCPClock(trackAudio, now)
-	var peer *peerStreamStats
-	if trackAudio {
-		peer = &media.peerAudio
-	} else {
-		peer = &media.peerVideo
-	}
-	if senderSSRC == 0 {
-		senderSSRC = atomic.LoadUint32(&media.audioSSRC)
-	}
+func appendSTUNFingerprint(buf []byte) []byte {
+	adjLen := len(buf) + 8 - stunHeaderLen
+	binary.BigEndian.PutUint16(buf[2:4], uint16(adjLen))
+	fp := crc32.ChecksumIEEE(buf) ^ stunFingerprintXOR
+	var val [4]byte
+	binary.BigEndian.PutUint32(val[:], fp)
+	return appendSTUNAttr(buf, stunAttrFingerprint, val[:])
+}
 
-	sourceSSRC, highestSeq, lostWord, jitterTicks, lsr, dlsr := peer.snapshotReport(now.UnixNano())
-	srtcpIndex := atomic.AddUint32(&media.srtcpIndex, 1)
+func buildSTUNBindingRequest(username, secret string, priority uint32, controlling uint64) ([]byte, [12]byte) {
+	var txID [12]byte
+	_, _ = rand.Read(txID[:])
+	buf := make([]byte, stunHeaderLen, 128)
+	binary.BigEndian.PutUint16(buf[0:2], stunTypeBindingRequest)
+	binary.BigEndian.PutUint32(buf[4:8], stunMagicCookie)
+	copy(buf[8:20], txID[:])
 
-	var twcc []byte
-	if includeFeedback {
-		fbMediaSSRC := atomic.LoadUint32(&media.peerVideo.ssrc)
-		if fbMediaSSRC == 0 {
-			fbMediaSSRC = atomic.LoadUint32(&media.peerAudio.ssrc)
+	if username != "" {
+		buf = appendSTUNAttr(buf, stunAttrUsername, []byte(username))
+	}
+	var pval [4]byte
+	binary.BigEndian.PutUint32(pval[:], priority)
+	buf = appendSTUNAttr(buf, stunAttrPriority, pval[:])
+
+	var cval [8]byte
+	binary.BigEndian.PutUint64(cval[:], controlling)
+	buf = appendSTUNAttr(buf, stunAttrICEControlling, cval[:])
+
+	if secret != "" {
+		buf = appendSTUNIntegrity(buf, secret)
+	}
+	buf = appendSTUNFingerprint(buf)
+	binary.BigEndian.PutUint16(buf[2:4], uint16(len(buf)-stunHeaderLen))
+	return buf, txID
+}
+
+func buildSTUNBindingResponse(txID [12]byte, clientAddr *net.UDPAddr, secret string) []byte {
+	buf := make([]byte, stunHeaderLen, 96)
+	binary.BigEndian.PutUint16(buf[0:2], stunTypeBindingResponse)
+	binary.BigEndian.PutUint32(buf[4:8], stunMagicCookie)
+	copy(buf[8:20], txID[:])
+
+	if ip4 := clientAddr.IP.To4(); ip4 != nil {
+		var val [8]byte
+		val[1] = 0x01
+		binary.BigEndian.PutUint16(val[2:4], uint16(clientAddr.Port)^uint16(stunMagicCookie>>16))
+		binary.BigEndian.PutUint32(val[4:8], binary.BigEndian.Uint32(ip4)^stunMagicCookie)
+		buf = appendSTUNAttr(buf, stunAttrXORMappedAddress, val[:])
+	} else if ip16 := clientAddr.IP.To16(); ip16 != nil {
+		var val [20]byte
+		val[1] = 0x02
+		binary.BigEndian.PutUint16(val[2:4], uint16(clientAddr.Port)^uint16(stunMagicCookie>>16))
+		var mask [16]byte
+		binary.BigEndian.PutUint32(mask[0:4], stunMagicCookie)
+		copy(mask[4:16], txID[:])
+		for i := 0; i < 16; i++ {
+			val[4+i] = ip16[i] ^ mask[i]
 		}
-		if fbMediaSSRC != 0 {
-			twcc = buildRTCPTransportCCPayload(media, senderSSRC, fbMediaSSRC)
-		}
+		buf = appendSTUNAttr(buf, stunAttrXORMappedAddress, val[:])
 	}
 
-	srLen := 28
-	rc := byte(0)
-	if sourceSSRC != 0 {
-		srLen = 52
-		rc = 1
+	if secret != "" {
+		buf = appendSTUNIntegrity(buf, secret)
 	}
-
-	compound := make([]byte, srLen+28+len(twcc))
-
-	// 1. RTCP Sender Report (PT=200) with per-SSRC TxPkts/TxOctets per RFC 3550 Section 6.4.1
-	compound[0] = 0x80 | rc
-	compound[1] = PayloadTypeRTCPSR
-	binary.BigEndian.PutUint16(compound[2:4], uint16(srLen/4-1))
-	binary.BigEndian.PutUint32(compound[4:8], senderSSRC)
-
-	// Sender Info (20 bytes at offset 8..28)
-	ntpSec := uint64(now.Unix()) + ntpUnixEpochOffset
-	ntpFrac := (uint64(now.Nanosecond()) << 32) / 1_000_000_000
-	binary.BigEndian.PutUint32(compound[8:12], uint32(ntpSec))
-	binary.BigEndian.PutUint32(compound[12:16], uint32(ntpFrac))
-	binary.BigEndian.PutUint32(compound[16:20], rtpTS)
-	binary.BigEndian.PutUint32(compound[20:24], txPkts)
-	binary.BigEndian.PutUint32(compound[24:28], txOcts)
-
-	if rc == 1 {
-		binary.BigEndian.PutUint32(compound[28:32], sourceSSRC)
-		binary.BigEndian.PutUint32(compound[32:36], lostWord)
-		binary.BigEndian.PutUint32(compound[36:40], highestSeq)
-		binary.BigEndian.PutUint32(compound[40:44], jitterTicks)
-		binary.BigEndian.PutUint32(compound[44:48], lsr)
-		binary.BigEndian.PutUint32(compound[48:52], dlsr)
-	}
-
-	// 2. RTCP SDES (PT=202, SC=1, length=6 words -> 28 bytes)
-	sdes := compound[srLen : srLen+28]
-	sdes[0] = 0x81 // V=2, P=0, SC=1
-	sdes[1] = PayloadTypeRTCPSDES
-	binary.BigEndian.PutUint16(sdes[2:4], 6)
-	binary.BigEndian.PutUint32(sdes[4:8], senderSSRC)
-	sdes[8] = 1  // CNAME item
-	sdes[9] = 16 // CNAME length
-	copy(sdes[10:26], cname[:])
-	sdes[26] = 0 // END item
-	sdes[27] = 0 // 32-bit padding
-
-	// 3. Optional RTPFB Transport-Wide CC Feedback (PT=205, FMT=15)
-	if len(twcc) > 0 {
-		copy(compound[srLen+28:], twcc)
-	}
-
-	return sealSRTCPPacketWithCipher(compound, senderSSRC, srtcpIndex, tx)
+	buf = appendSTUNFingerprint(buf)
+	binary.BigEndian.PutUint16(buf[2:4], uint16(len(buf)-stunHeaderLen))
+	return buf
 }
-
-// buildSRTCPReceiverReportWithCipher constructs an RFC 7714 Section 9.2 / RFC 3550 SRTCP Receiver Report.
-func buildSRTCPReceiverReportWithCipher(senderSSRC, sourceSSRC uint32, highestSeq uint32, srtcpIndex uint32, tx *srtpContext) []byte {
-	compound := make([]byte, 32)
-	compound[0] = 0x81              // V=2, P=0, Count=1
-	compound[1] = PayloadTypeRTCPRR // PT=201 Receiver Report
-	binary.BigEndian.PutUint16(compound[2:4], 7)
-	binary.BigEndian.PutUint32(compound[4:8], senderSSRC)
-
-	binary.BigEndian.PutUint32(compound[8:12], sourceSSRC)
-	binary.BigEndian.PutUint32(compound[16:20], highestSeq)
-	binary.BigEndian.PutUint32(compound[20:24], uint32(randRange(12, 36)))
-	return sealSRTCPPacketWithCipher(compound, senderSSRC, srtcpIndex, tx)
-}
-

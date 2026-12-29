@@ -91,9 +91,9 @@ func TestVP8FragmentedSRTPRoundTrip(t *testing.T) {
 		t.Fatalf("newSRTPContext rx: %v", err)
 	}
 
-	var txMedia, rxMedia rtpMediaState
-	txMedia.rotate()
-	rxMedia.rotate()
+	var txMedia, rxMedia rtpState
+	txMedia.init()
+	rxMedia.init()
 
 	orig := make([]byte, 1250)
 	_, _ = rand.Read(orig)
@@ -108,10 +108,9 @@ func TestVP8FragmentedSRTPRoundTrip(t *testing.T) {
 
 	for i, chunk := range chunks {
 		buf := make([]byte, 1500)
-		marker := i == len(chunks)-1
 		sameTS := i > 0
 		meta := [2]byte{42, (uint8(i) << 4) | uint8(len(chunks))}
-		n := wrapMediaPacketWithMeta(buf, chunk, &txMedia, now, false, sameTS, &marker, false, &meta, tx)
+		n := wrapRTP(buf, chunk, &txMedia, now, false, sameTS, &meta, tx)
 		if n <= 0 {
 			t.Fatalf("wrap chunk %d failed", i)
 		}
@@ -119,7 +118,7 @@ func TestVP8FragmentedSRTPRoundTrip(t *testing.T) {
 			t.Fatalf("chunk %d wire UDP length %d >= 689B (Vodafone safe limit)", i, n)
 		}
 
-		decLen, _, _, ok := unwrapRTPPacketWithFrag(dst, buf[:n], rx, nil, &rxMedia.fragReasm, nowNs, 0)
+		decLen, ok := unwrapRTP(dst, buf[:n], rx, &rxMedia.fragReasm, nowNs)
 		if !ok {
 			t.Fatalf("unwrap chunk %d failed", i)
 		}

@@ -1,18 +1,24 @@
-# webrtc-obfs
+# webrtc-obfs (`mihomo-zerodep`)
 
-Standalone Go `net.PacketConn` wrapper providing RFC 7983 WebRTC framing (STUN, DTLS 1.2, SRTP `AEAD_AES_128_GCM`) with active-probe defense, VP8/Opus RTP shaping, RTCP/TWCC feedback, and reactive TOTP backup port hopping.
+Zero-dependency Go `net.PacketConn` wrapper providing RFC 7983 WebRTC framing (STUN, DTLS 1.2, SRTP `AEAD_AES_128_GCM`) with active-probe defense, VP8/Opus RTP shaping, and `>640B` VP8 datagram splitting.
 
-Extracted from [Aetheria](https://github.com/nxvr443/Aetheria).
+This branch (`mihomo-zerodep`) replaces all external dependencies (`pion/dtls`, `pion/stun`, `golang.org/x/crypto`) with a fixed, stdlib-only browser-like DTLS 1.2 profile (`TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256`, `X25519`, ephemeral ECDSA P-256 cert, stateless `HelloVerifyRequest` cookie, `extended_master_secret`, `use_srtp` `0x0007`).
+
+For the full `pion/dtls`-based implementation (including RTCP/TWCC compound reports, TOTP backup port hopping, and wire tracing), see `main`.
 
 ## Dependencies
 
-`github.com/pion/stun/v3`, `golang.org/x/crypto`, and the Go standard library (with the patched `pion/dtls/v3 v3.1.16` vendored under `internal/pion-dtls` so no `replace` directive is required by consumers).
+None (Go standard library only, `go 1.25.0`).
+
+## Binary size delta
+
+Measured with `GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w"` against a baseline importing `net`, `crypto/tls`, `crypto/ecdh`, and `crypto/ecdsa`:
+
+- baseline: `3,104,952 bytes` (`3,032.18 KB`)
+- with `webrtc-obfs` (`mihomo-zerodep`): `3,145,912 bytes` (`3,072.18 KB`)
+- delta: **`+40,960 bytes` (`+40.00 KB`)**
 
 ## Usage
-
-```go
-go get github.com/nxvr443/webrtc-obfs
-```
 
 ```go
 // Server
@@ -29,16 +35,19 @@ wrapped := webrtcobfs.WrapClientPacketConnWithConfig(udpConn, webrtcobfs.ClientC
 
 ## Layout
 
-- `config.go`: configuration types, constants, and `DeriveSTUNSecret`
-- `dtls.go`: ephemeral ECDSA certificates, demux conn, DTLS helpers
-- `srtp.go`: `AEAD_AES_128_GCM` SRTP/SRTCP cipher, ROC tracking, anti-replay
-- `rtp.go`: VP8/Opus RTP framing, RTCP compound reports, TWCC feedback
+- `stun.go`: STUN Binding request/response, `MESSAGE-INTEGRITY`, `FINGERPRINT`, `XOR-MAPPED-ADDRESS` (IPv4/IPv6), `DeriveSTUNSecret`
+- `dtls_lite.go`: minimal stdlib-only DTLS 1.2 handshake and `EXTRACTOR-dtls_srtp` key exporter
+- `srtp.go`: `AEAD_AES_128_GCM` SRTP/SRTCP cipher, 32-bit ROC tracking, 128-packet anti-replay window
+- `rtp_lite.go`: VP8 (PT 96) / Opus (PT 111) RTP framing with `0xBEDE` extensions
 - `frag.go`: VP8 RTP datagram splitting (`>640B`) and bounded out-of-order reassembly
-- `stun.go`: STUN Binding request/response helpers and session state
-- `blackhole.go`: reactive silent-drop detection and TOTP backup port hopping
-- `server.go`: `ServerPacketConn`, demultiplexing, rate limits, 5s IP grace window
-- `client.go`: `ClientPacketConn`, handshake, keepalives, socket migration
-- `wiretrace.go`: optional wire packet dissection tracer
+- `conn.go`: `ServerPacketConn` / `ClientPacketConn` RFC 7983 demux, strict STUN HMAC gate, 15s migration alias on port hop, 5s IP grace window
+
+## Verification
+
+```sh
+go vet ./...
+go test -race -v ./...
+```
 
 ## License
 
