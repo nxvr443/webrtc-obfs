@@ -126,6 +126,17 @@ func wrapRTP(out, payload []byte, m *rtpState, now time.Time, forceAudio, sameTS
 			out[32] = fragMeta[1]
 			copy(out[hdrLen+3+rtpFragHeaderLen:], payload)
 			total = hdrLen + 3 + rtpFragHeaderLen + len(payload)
+			maxPad := maxRTPFragPayload - 1 - len(payload)
+			if maxPad > 48 {
+				maxPad = 48
+			}
+			if maxPad > 0 && total+maxPad+srtpTagLen <= len(out) && randBoolPct(60) {
+				padLen := randRange(1, maxPad)
+				_, _ = rand.Read(out[total : total+padLen-1])
+				out[total+padLen-1] = byte(padLen)
+				total += padLen
+				out[0] |= rtpFlagPadding
+			}
 		} else {
 			out[29] = vp8DataXByte
 			copy(out[hdrLen+3:], payload)
