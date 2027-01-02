@@ -435,6 +435,7 @@ func (c *ServerPacketConn) mediaAndCleanupWorker() {
 					}
 				}
 				if sess.sched.shouldSendVideoKeepalive(nowNano, isActive) {
+					sess.sched.activeCoverLevel(&sess.media, nowNano)
 					if err := c.sendWrappedRTP(nil, box.addr, sess, false, false, nil, true, false); errors.Is(err, net.ErrClosed) {
 						closedErr = true
 						return false
@@ -850,6 +851,7 @@ func (c *ServerPacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) 
 			atomic.StoreInt64(&sess.lastSeenNano, nowNs)
 			if payloadLen > 0 {
 				atomic.StoreInt64(&sess.lastRTPNano, nowNs)
+				sess.sched.recordRXBytes(&sess.media, payloadLen, nowNs)
 			}
 			sess.remoteAddr.Store(remoteAddrBox{addr: addr})
 			peerTS := binary.BigEndian.Uint32(raw[4:8])
