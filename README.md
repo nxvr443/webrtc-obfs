@@ -1,18 +1,25 @@
 # webrtc-obfs
 
-Standalone Go `net.PacketConn` wrapper providing RFC 7983 WebRTC framing (STUN, DTLS 1.2, SRTP `AEAD_AES_128_GCM`) with active-probe defense, VP8/Opus RTP shaping, RTCP/TWCC feedback, and reactive TOTP backup port hopping.
+Universal RFC 7983 WebRTC framing layer (`STUN` + `DTLS 1.2` + `SRTP AEAD_AES_128_GCM`) for **any** Go `net.PacketConn` / UDP protocol (Hysteria 2, WireGuard, TUIC, KCP, raw QUIC).
 
-Extracted from [Aetheria](https://github.com/nxvr443/Aetheria).
+Includes active-probe defense (fail-closed STUN HMAC gate), VP8/Opus RTP shaping, randomized VP8 fragmentation (`< 689B` mobile-safe packets), RFC 3550 padding, adaptive reverse VP8 cover traffic, RTCP/TWCC feedback, and TOTP backup port hopping.
 
-## Dependencies
+See [SPEC.md](SPEC.md) for the exact wire format and test vectors. Extracted from [Aetheria](https://github.com/nxvr443/Aetheria).
 
-`github.com/pion/stun/v3`, `golang.org/x/crypto`, and the Go standard library (with the patched `pion/dtls/v3 v3.1.16` vendored under `internal/pion-dtls` so no `replace` directive is required by consumers).
+## Branches
+
+| Branch | Dependencies | Notes |
+| :--- | :--- | :--- |
+| `main` | `pion/stun/v3`, `golang.org/x/crypto`, vendored `internal/pion-dtls` | Full-featured framing, RTCP/TWCC, session rotation, adaptive reverse VP8 cover |
+| `mihomo-zerodep` | Go 1.20+ stdlib only | Minimal zero-dep implementation (~40–120 KB stripped), used in `MetaCubeX/mihomo` |
 
 ## Usage
 
 ```go
 go get github.com/nxvr443/webrtc-obfs
 ```
+
+Wrap any `net.PacketConn` on server and client:
 
 ```go
 // Server
@@ -27,14 +34,21 @@ wrapped := webrtcobfs.WrapClientPacketConnWithConfig(udpConn, webrtcobfs.ClientC
 })
 ```
 
+## Interop
+
+- [Aetheria](https://github.com/nxvr443/Aetheria) (`v2.2.8+`, reference server and Windows/Android clients)
+- [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo) (`Alpha`, `obfs: webrtc`, PR `#3704` & `#3738`)
+- Hiddify (`obfs: webrtc` and UDP `finalmask`)
+
 ## Layout
 
+- `SPEC.md`: wire protocol specification and test vectors
 - `config.go`: configuration types, constants, and `DeriveSTUNSecret`
 - `dtls.go`: ephemeral ECDSA certificates, demux conn, DTLS helpers
 - `srtp.go`: `AEAD_AES_128_GCM` SRTP/SRTCP cipher, ROC tracking, anti-replay
-- `rtp.go`: VP8/Opus RTP framing, RTCP compound reports, TWCC feedback
-- `frag.go`: VP8 RTP datagram splitting (`>640B`) and bounded out-of-order reassembly
-- `stun.go`: STUN Binding request/response helpers and session state
+- `rtp.go`: VP8/Opus RTP framing, RTCP compound reports, TWCC, adaptive reverse cover
+- `frag.go`: randomized VP8 RTP splitting (`maxRTPFragPayload = 639`) and out-of-order reassembly
+- `stun.go`: STUN Binding helpers and session state
 - `blackhole.go`: reactive silent-drop detection and TOTP backup port hopping
 - `server.go`: `ServerPacketConn`, demultiplexing, rate limits, 5s IP grace window
 - `client.go`: `ClientPacketConn`, handshake, keepalives, socket migration
@@ -42,4 +56,4 @@ wrapped := webrtcobfs.WrapClientPacketConnWithConfig(udpConn, webrtcobfs.ClientC
 
 ## License
 
-MIT
+MIT (Copyright 2026 nxvr443)
